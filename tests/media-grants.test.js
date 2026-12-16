@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  approveMediaGrant, approveMediaFromReceipt, generateFromMediaGrant, assertStoredMediaGrant,
+  approveMediaGrant, approveMediaFromReceipt, generateFromMediaGrant, assertStoredMediaGrant, stagePlanMedia,
 } from '../tools/media-grants.js';
 import { digestText } from '../tools/workflow.js';
 
@@ -62,6 +62,7 @@ async function fixture(t, overrides = {}) {
     ...(overrides.resolvePlanDigest ? { resolvePlanDigest: overrides.resolvePlanDigest } : {}) });
   return {
     root, other, saved, questions, dispatch, artifacts, providers,
+    call, execution, store,
     approve: (args = {}, project = { root }) => call(approveMediaGrant, project, { ...SCOPE, ...args }),
     generate: (args = {}, project = { root }) => call(generateFromMediaGrant, project, {
       ...SCOPE, text: TEXT, operationId: 'take-01', ...args,
@@ -187,9 +188,9 @@ test('a changed prompt, model, purpose or grant under the same operation ID is r
 test('swapping model, purpose, provider or project is refused before any dispatch', async t => {
   const f = await fixture(t);
   const grantId = await approved(f);
-  await assert.rejects(f.generate({ grantId, model: 'model-b' }), /covers model model-a/);
+  await assert.rejects(f.generate({ grantId, model: 'model-b' }), /different model/);
   await assert.rejects(f.generate({ grantId, purpose: '片头动效' }), /another purpose/);
-  await assert.rejects(f.generate({ grantId, provider: 'other' }), /covers provider/);
+  await assert.rejects(f.generate({ grantId, provider: 'other' }), /different provider/);
   await assert.rejects(f.generate({ grantId, currency: 'USD' }), /covers CNY/);
   await assert.rejects(f.generate({ grantId }, { root: f.other }), /No media approval with this ID/);
   await assert.rejects(f.generate({ grantId: 'nope' }), /grantId returned by approve_media/);
@@ -369,10 +370,11 @@ const planReceipt = extra => ({
 
 test('a plan approval receipt mints both required receipts without asking again', async t => {
   const f = await fixture(t);
-  const result = await f.approveFromReceipt({}, planReceipt());
+  await assert.rejects(f.approveFromReceipt({}, planReceipt()), /Missing current plan digest/);
+  const result = await f.approveFromReceipt({}, planReceipt(), { planDigest: 'a'.repeat(64) });
 
   assert.equal(result.approved, true);
-  assert.equal(result.planBound, undefined, '没有方案摘要时不假装绑定');
+  assert.equal(result.planBound, true);
   assert.equal(f.questions.length, 0, '同一条批准不应该再问一次');
 
   const grant = f.grant();
@@ -408,6 +410,23 @@ test('a plan-bound grant stops dispatching once the plan changes', async t => {
   assert.equal(f.dispatch.length, 1);
 });
 
+test('new plan approval uses an immutable grant without resetting the scope budget', async t => {
+  const f = await fixture(t);
+  const first = await f.approveFromReceipt({},planReceipt(),{planDigest:'a'.repeat(64)});
+  f.setPlanDigest(async ()=>'a'.repeat(64));
+  await f.generate({grantId:first.grantId});
+  const held=f.grant().spent;
+  const second=await f.approveFromReceipt({},planReceipt(),{planDigest:'b'.repeat(64)});
+  assert.notEqual(second.grantId,first.grantId);
+  assert.equal(f.grant().spent,held);
+  assert.equal(f.grant().planDigest,'a'.repeat(64));
+  assert.equal(f.record().grants[second.grantId].planDigest,'b'.repeat(64));
+  assert.equal(second.remaining,6);
+  f.setPlanDigest(async ()=>'b'.repeat(64));
+  assert.equal((await f.generate({grantId:second.grantId,operationId:'take2'})).remaining,2);
+  await assert.rejects(f.generate({grantId:second.grantId,operationId:'take3'}), /remaining budget/);
+});
+
 test('a plan-bound grant fails closed when the plan digest cannot be verified', async t => {
   const f = await fixture(t);
   const approved = await f.approveFromReceipt({}, planReceipt(), { planDigest: 'c'.repeat(64) });
@@ -415,3 +434,92 @@ test('a plan-bound grant fails closed when the plan digest cannot be verified', 
   assert.equal(f.dispatch.length, 0);
 });
 
+test('batch preflight, duplicate scopes and failed writes leave old grant unchanged', async t => {
+  const f = await fixture(t, { estimate: () => 6, resolvePlanDigest: async () => 'a'.repeat(64) });
+  const stage = media => stagePlanMedia({ project: { root: f.root }, execution: f.execution,
+    receipt: planReceipt(), planDigest: 'a'.repeat(64), store: f.store, providers: f.providers, media });
+  const [{ grantId }] = await stage([{ ...SCOPE, costLimit: 4 }]);
+  await assert.rejects(stage([SCOPE, { ...SCOPE, model: 'missing' }]), /matching media model/);
+  await assert.rejects(stage([SCOPE, { ...SCOPE, purpose: ` ${SCOPE.purpose}` }]), /Duplicate/);
+  f.failPutOn(() => true);
+  await assert.rejects(stage([SCOPE, { ...SCOPE, model: 'model-b' }]), /store write/);
+  assert.equal(f.grant().costLimit, 4);
+  assert.equal(Object.keys(f.record().grants).length, 1);
+  await assert.rejects(f.generate({ grantId }), /remaining budget/);
+  assert.equal(f.dispatch.length, 0);
+});
+
+test('a standalone cumulative approval never reuses plan authority; same-scope holds still count', async t => {
+  const f = await fixture(t, { resolvePlanDigest: async () => 'a'.repeat(64) });
+  const plan = await f.approveFromReceipt({}, planReceipt(), { planDigest: 'a'.repeat(64) });
+  await f.generate({ grantId: plan.grantId });
+  const direct = await f.approve();
+  assert.notEqual(direct.grantId, plan.grantId);
+  assert.equal(direct.remaining, 6);
+  assert.equal(f.questions.length, 2);
+  f.setPlanDigest(async () => null);
+  await f.generate({ grantId: direct.grantId, operationId: 'new' });
+  assert.equal((await f.approve()).remaining, 2);
+  await assert.rejects(f.generate({ grantId: plan.grantId, operationId: 'stale' }), /方案在批准后被改动/);
+});
+
+test('a plan change during estimation releases the reservation before generation', async t => {
+  let digest = 'a'.repeat(64);
+  const f = await fixture(t, { resolvePlanDigest: async () => digest, estimate: () => { digest = 'b'.repeat(64); return 4; } });
+  const { grantId } = await f.approveFromReceipt({}, planReceipt(), { planDigest: digest });
+  await assert.rejects(f.generate({ grantId }), /方案在批准后被改动/);
+  assert.equal(f.dispatch.length, 0);
+  assert.equal(f.grant().spent, 0);
+  assert.equal(f.operations().length, 0);
+});
+
+test('one-shot requests survive adapter reload, never reuse a receipt for a new request and require exact prompt approval', async t => {
+  const f = await fixture(t);
+  const single = { ...SCOPE, text: TEXT };
+  f.answer(true, false);
+  assert.deepEqual(await f.call(generateFromMediaGrant, { root: f.root }, single), { approved: false });
+  assert.equal(f.saved.size, 0);
+  const first = await f.call(generateFromMediaGrant, { root: f.root }, single);
+  assert.ok(f.questions.at(-2).detail.includes(TEXT));
+  const another = await import('../tools/media-grants.js?after-reload');
+  const second = await f.call(another.generateFromMediaGrant, { root: f.root }, single);
+  assert.equal(second.replayed, true);
+  assert.equal(second.path, first.path);
+  assert.equal(f.questions.length, 4);
+  assert.equal(f.dispatch.length, 1);
+  await assert.rejects(f.generate({ grantId: first.grantId }), /switch approval channels/);
+  await f.call(another.generateFromMediaGrant, { root: f.root }, { ...single, operationId: 'different-asset' });
+  assert.equal(f.questions.length, 6);
+  assert.equal(f.dispatch.length, 2);
+  assert.equal(JSON.stringify(f.record()).includes(TEXT), false);
+});
+
+test('one-shot unknown outcome blocks new IDs, other channels and provider error leakage', async t => {
+  let calls = 0;
+  const f = await fixture(t, { generate: async () => { calls++; throw Error('PRIVATE_TOKEN https://example.invalid?sig=secret'); } });
+  const grantId = await approved(f);
+  const single = { ...SCOPE, text: TEXT };
+  const check = err => err.code === 'E_RECONCILE' && !err.cause && !/PRIVATE_TOKEN|secret|https/.test(err.message);
+  await assert.rejects(f.call(generateFromMediaGrant, { root: f.root }, single), check);
+  const another = await import('../tools/media-grants.js?after-unknown');
+  await assert.rejects(f.call(another.generateFromMediaGrant, { root: f.root }, { ...single, operationId: 'different' }), check);
+  await assert.rejects(f.generate({ grantId }), check);
+  assert.equal(f.operations()[0].reserved, 4);
+  assert.equal(calls, 1);
+});
+
+test('two independent module instances cannot both dispatch an operation on shared storage', async t => {
+  const another = await import('../tools/media-grants.js?concurrent');
+  const started = Promise.withResolvers(), hold = Promise.withResolvers();
+  const f = await fixture(t, { estimate: async () => { started.resolve(); await hold.promise; return 6; } });
+  const grantId = await approved(f);
+  const args = { ...SCOPE, grantId, text: TEXT, operationId: 'take-01' };
+  const first = f.generate({ grantId });
+  await started.promise;
+  try { await assert.rejects(f.call(another.generateFromMediaGrant, { root: f.root }, args), /Another media operation/); }
+  finally { hold.resolve(); }
+  await first;
+  assert.equal((await f.call(another.generateFromMediaGrant, { root: f.root }, args)).replayed, true);
+  assert.equal(f.dispatch.length, 1);
+  assert.equal(f.grant().spent, 6);
+});

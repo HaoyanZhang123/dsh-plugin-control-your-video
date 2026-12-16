@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, realpathSync, statSync } from 'node:fs';
-import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { saveDocuments, loadDocuments, inspectDocuments } from './documents.js';
+import { verifyFile, verifyEvidence } from './verification.js';
 
 const MAX_PLAN_BYTES = 512 * 1024;
 const MAX_RUNS = 20;
@@ -87,6 +89,8 @@ async function pinnedDigest(root, path, signal, label) {
 }
 
 async function loadPlan(root) {
+  const docs = await loadDocuments(root);
+  if (docs) return docs;
   const actual = existingProjectFile(root, 'plan.md');
   const info = await lstat(actual);
   if (info.size > MAX_PLAN_BYTES) throw new Error('plan.md exceeds 512 KiB.');
@@ -95,22 +99,9 @@ async function loadPlan(root) {
   return { text, digest: createHash('sha256').update(source).digest('hex') };
 }
 
-async function savePlan(root, text) {
-  requireText(text, 'plan.md', MAX_PLAN_BYTES);
-  if (Buffer.byteLength(text) > MAX_PLAN_BYTES) throw new Error('plan.md exceeds 512 KiB.');
-  const path = projectFile(root, 'plan.md');
-  const temporary = projectFile(root, `.cyv-plan-${randomUUID()}.tmp`);
-  await writeFile(temporary, text, { flag: 'wx' });
-  try {
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-  return { path, digest: digestText(text) };
-}
-
-function planReport(inspectPlan, root, text) {
-  return inspectPlan(text, {
+function planReport(inspectPlan, root, doc) {
+  const inspect = doc.storyboard ? inspectDocuments : inspectPlan;
+  return inspect(doc.storyboard ? doc : doc.text, {
     assetExists(path) {
       try {
         existingProjectFile(root, path);
@@ -180,7 +171,7 @@ function approvalShots(report) {
   });
 }
 
-function assertSampleSelection(shots, sampleShots, sampleMaxSeconds, fps) {
+function assertSampleSelection(shots, sampleShots, sampleMaxSeconds, fps, shortDraft=false) {
   if (!Array.isArray(sampleShots) || !sampleShots.length) {
     throw new Error('Select unique shot IDs for the sample.');
   }
@@ -202,12 +193,16 @@ function assertSampleSelection(shots, sampleShots, sampleMaxSeconds, fps) {
       throw new Error('The sample time limit must cover one or more frames and end before its selected shots.');
     }
   }
+  if (shortDraft) {
+    if (selected.length!==shots.length || sampleMaxSeconds!=null || shots.reduce((sum,s)=>sum+s.duration,0)>5) throw new Error('完整初版限五秒内、全部镜头、无截短。');
+    return;
+  }
   if (selected.length === shots.length && (sampleMaxSeconds === undefined || sampleMaxSeconds === null)) {
     throw new Error('Use a representative subset of shots or specify a shorter sample time limit.');
   }
 }
 
-function assertRecipeLayout(shots, spec, sampleShots, sampleMaxSeconds) {
+function assertRecipeLayout(shots, spec, sampleShots, sampleMaxSeconds, shortDraft) {
   if (spec.shots.length !== shots.length) {
     throw new Error('The recipe must implement every planned shot exactly once.');
   }
@@ -218,7 +213,7 @@ function assertRecipeLayout(shots, spec, sampleShots, sampleMaxSeconds) {
       throw new Error(`Recipe shot ${actual.id} does not match the order, ID and duration in plan.md.`);
     }
   }
-  assertSampleSelection(shots, sampleShots, sampleMaxSeconds, spec.canvas.fps);
+  assertSampleSelection(shots, sampleShots, sampleMaxSeconds, spec.canvas.fps, shortDraft);
 }
 
 function validateExternal(value) {
@@ -273,7 +268,7 @@ function routeCanvas(plan) {
 
 function routeAudio(plan) {
   if (plan.route === 'external') return plan.external.audio;
-  return plan.spec.audio?.mode === 'none' ? 'none' : 'required';
+  return !plan.spec.audio || plan.spec.audio.mode === 'none' ? 'none' : 'required';
 }
 
 function planShotsOf(plan) {
@@ -337,6 +332,8 @@ function bindingPayload(plan) {
     sampleShots: plan.sampleShots,
     sampleMaxSeconds: plan.sampleMaxSeconds ?? null,
     creative: plan.creativeDigest,
+    ...(plan.contract===3 ? {contract:3,media:plan.mediaDeclarations??null,sampleStart:plan.sampleStart??0} : {}),
+    ...(plan.shortDraft ? {shortDraft:true} : {}),
   };
 }
 
@@ -370,7 +367,10 @@ async function evaluatePlan(root, state) {
   if (!state.creative) return { ok: false, reason: '还没有确认创意方向。' };
   const plan = state.plan;
   if (!plan) return { ok: false, reason: '还没有批准过这份方案。' };
-  if (!isBoundPlan(plan)) return { ok: false, legacy: true, reason: NEED_REVIEW };
+  if (!isBoundPlan(plan) || plan.contract!==3 || !state.projectIdentity) return { ok: false, legacy: true, reason: NEED_REVIEW };
+  if (state.planHold || (state.delegation?.mode!=='auto' && plan.decision==='delegated')) {
+    return {ok:false, reason:'当前协作要求重新确认方案。'};
+  }
   if (plan.creativeDigest !== state.creative.digest) {
     return { ok: false, reason: '创意方向在批准后变了。先确认当前方向，再重审方案。' };
   }
@@ -380,11 +380,11 @@ async function evaluatePlan(root, state) {
   } catch (error) {
     return { ok: false, reason: '读不到 plan.md：' + error.message };
   }
-  if (current.digest !== plan.digest) {
+  if (!current.storyboard || current.digest !== plan.digest) {
     return {
       ok: false,
       changed: true,
-      reason: `plan.md 在批准后被改动（当前 ${shortDigest(current.digest)}，批准 ${shortDigest(plan.digest)}）。`
+      reason: `创作文档在批准后被改动（当前 ${shortDigest(current.digest)}，批准 ${shortDigest(plan.digest)}）。`
         + '重新批准当前版本后才能继续。',
     };
   }
@@ -417,6 +417,9 @@ async function requireSample(root, state, signal) {
 
 async function requireAcceptedSample(root, state, signal) {
   const sample = await requireSample(root, state, signal);
+  if (state.sampleHold) throw new Error('用户要求先看小样或退回修改，请等待当前小样获认可。');
+  await requireReview(root,state.review,sample);
+  if (reviewMatches(state,sample)) return sample;
   const accepted = state.acceptedSample;
   if (!accepted || accepted.digest !== sample.digest || accepted.bindingDigest !== sample.bindingDigest) {
     throw new Error('The user must accept the current sample first.');
@@ -498,6 +501,19 @@ function projectKey(root) {
   return digestText(process.platform === 'win32' ? root.toLowerCase() : root);
 }
 
+function reviewed(review,sample) {
+  return !!sample && review?.passed===true && review.digest===sample.digest && review.bindingDigest===sample.bindingDigest;
+}
+
+async function requireReview(root,review,sample) {
+  if (!reviewed(review,sample)) throw new Error('先对当前文件取证并完成专业自检，再决定是否推进。');
+  await verifyEvidence(root,sample.digest,review.evidenceIds,{visual:true});
+}
+
+function reviewMatches(state,sample) {
+  return !state.sampleHold && state.delegation?.mode!=='deep' && reviewed(state.review,sample);
+}
+
 function blankState() {
   return { version: 2, creative: null, plan: null, sample: null, acceptedSample: null, full: null, runs: {}, legacyReview: null };
 }
@@ -508,6 +524,9 @@ function normalizeState(raw) {
   return {
     version: state.version === 2 ? 2 : (state.version ?? 1),
     creative: state.creative ?? null,
+    projectIdentity:state.projectIdentity??null, sampleHold:!!state.sampleHold, planHold:!!state.planHold,
+    fullReview:state.fullReview??null, pendingRender:state.pendingRender??null,
+    delegation: state.delegation ?? null, review: state.review ?? null,
     plan: state.plan ?? null,
     sample: state.sample ?? null,
     acceptedSample: state.acceptedSample ?? null,
@@ -521,7 +540,8 @@ export function assertStoredWorkflow(value) {
   if (!value || typeof value !== 'object' || !Object.hasOwn(value, 'creative')) {
     throw new Error('Invalid production approval record.');
   }
-  for (const fact of [value.creative, value.plan, value.acceptedSample].filter(Boolean)) {
+  for (const fact of [value.creative, value.plan, value.acceptedSample, value.delegation].filter(Boolean)) {
+    if (fact===value.creative && fact.decision==='default-smart' && fact.receipt===null) continue;
     if (!fact.receipt || typeof fact.receipt.sessionId !== 'string'
       || typeof fact.receipt.callId !== 'string' || typeof fact.receipt.questionId !== 'string') {
       throw new Error('Approval record has no Host receipt.');
@@ -587,17 +607,40 @@ async function evaluateSample(root, state, evaluated, signal) {
   if (digest !== sample.digest) {
     return { state: 'tampered', reason: '样片文件在登记后被改动：' + sample.path };
   }
-  const accepted = Boolean(state.acceptedSample) && state.acceptedSample.digest === sample.digest
+  const accepted = !state.sampleHold && Boolean(state.acceptedSample) && state.acceptedSample.digest === sample.digest
     && state.acceptedSample.bindingDigest === sample.bindingDigest;
-  return { state: accepted ? 'accepted' : 'ready', accepted, reason: accepted ? null : '样片还没有被用户认可。' };
+  return { state: accepted ? 'accepted' : 'ready', accepted, reason: accepted || reviewMatches(state,sample) ? null : '样片还没有被用户认可。' };
+}
+
+async function delivery(root,state,evaluated,signal) {
+  const full=fullView(state,evaluated);
+  if(!full) return {technical:'missing',current:false,userAccepted:null};
+  const file=await verifyFile(root,full,signal);
+  let reason=full.reason;
+  if(file.state!=='valid') reason='成片缺失、已更换或无法校验。';
+  if(!reason) {
+    try {
+      await requireAcceptedSample(root,state,signal);
+      await assertPinnedInputs(root,state.plan,signal);
+    } catch(error) { signal?.throwIfAborted(); reason=error.message; }
+  }
+  const review=state.fullReview;
+  let content='unreviewed';
+  if(review?.digest===full.digest && review.bindingDigest===state.full.bindingDigest) {
+    try {
+      await verifyEvidence(root,full.digest,review.evidenceIds,{visual:true});
+      content=review.passed?'agent-reviewed':'failed';
+    } catch {content='evidence-invalid';}
+  }
+  return {technical:file.state,current:!reason,reason,content,userAccepted:null,path:full.path,digest:full.digest,planDigest:state.full.planDigest};
 }
 
 function fullView(state, evaluated) {
   const full = state.full;
   if (!full) return null;
   const current = evaluated.ok && full.bindingDigest === evaluated.plan.bindingDigest
-    && Boolean(state.acceptedSample) && state.acceptedSample.digest === full.sampleDigest
-    && state.acceptedSample.bindingDigest === full.bindingDigest;
+    && ((state.acceptedSample?.digest === full.sampleDigest && state.acceptedSample?.bindingDigest === full.bindingDigest)
+      || (reviewMatches(state,state.sample) && state.sample.digest===full.sampleDigest));
   return {
     path: full.path,
     digest: full.digest,
@@ -613,6 +656,7 @@ function runReceipt(run, extra = {}) {
     runId: run.runId,
     stage: run.stage,
     expectation: run.expectation,
+    sampleStart:run.sampleStart??0,
     outputPath: run.outputPath,
     planDigest: run.planDigest,
     executionDigest: run.executionDigest,
@@ -638,15 +682,21 @@ function pendingRunView(state) {
   return { runId: run.runId, stage: run.stage, expectation: run.expectation, outputPath: run.outputPath, createdAt: run.createdAt };
 }
 
-async function prepareRender(render, root, spec, shotIds, prefix, signal, sampleMaxSeconds) {
-  const file = `output/${prefix}-${randomUUID()}.mp4`;
-  const result = await render({ projectRoot: root, spec, shotIds, outputPath: file, signal,
-    ...(sampleMaxSeconds === undefined ? {} : { sampleMaxSeconds }),
+async function prepareRender(render, root, spec, shotIds, prefix, signal, sampleMaxSeconds,state,save,action) {
+  const start=shotIds?state.plan.sampleStart:0;
+  const request=digestText(stableJson({action,spec,shotIds,binding:state.plan.bindingDigest,sample:shotIds?null:state.sample.digest}));
+  const pending=state.pendingRender;
+  const resume=pending?.request===request && (await verifyFile(root,{path:pending.file,digest:pending.result?.sha256},signal)).state==='valid';
+  const file = resume?pending.file:`output/${prefix}-${randomUUID()}.mp4`;
+  const result = resume?pending.result:await render({ projectRoot: root, spec, shotIds, outputPath: file, signal,
+    ...(start?{range:{startSec:start,endSec:start+sampleMaxSeconds}}:sampleMaxSeconds === undefined ? {} : { sampleMaxSeconds }),
+    beforePublish:result=>save({...state,pendingRender:{request,file,result}}),
   });
   signal?.throwIfAborted();
-  const digest = await fingerprint(root, file, signal);
+  const digest = result.sha256;
+  if(!result.verified || (await verifyFile(root,{path:file,digest},signal)).state!=='valid') throw Object.assign(new Error('输出与已验证字节不符，拒绝登记。'),{code:'E_VERIFY'});
   const durationSec = result.durationSec ?? result.duration;
-  return { path: file, digest, duration: durationSec, durationSec, media: result.verified ?? null };
+  return { path: file, digest, duration: durationSec, durationSec, media: result.verified, recovered:!!resume };
 }
 
 export async function withProjectLock(locks, root, operation) {
@@ -700,28 +750,62 @@ function mediaDetail(media) {
   return `\n\n媒体与费用 / Media & cost\n\n${rows.join('\n\n')}`;
 }
 
-export function createWorkflow({ store, requestApproval, inspectPlan, validateSpec, render, registerExternal, mintPlanMedia, locks = new Set() }) {
+async function instance(root) {
+  const info=await lstat(root,{bigint:true});
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('项目目录不可用。');
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
+
+export function createWorkflow({ store, requestApproval, inspectPlan, validateSpec, render, registerExternal, mintPlanMedia, preflightPlanMedia, locks = new Set() }) {
   return async function workflow(project, args, ctx) {
     identity(ctx);
     const root = project.root;
     return withProjectLock(locks, root, async key => {
-      const state = normalizeState(store.get(key));
+      const stored = normalizeState(store.get(key));
+      const projectIdentity = await instance(root);
+      const previousIdentity=stored.projectIdentity??stored.delegation?.projectIdentity;
+      const state = previousIdentity && previousIdentity!==projectIdentity ? blankState() : stored;
+      if (!previousIdentity && state.creative) state.creative={...state.creative,legacy:true};
       const save = async next => {
         ctx.signal?.throwIfAborted();
         // A record is only upgraded once it carries a self-proving snapshot; legacy
         // records stay as they are so opening or showing status never rewrites them.
         const record = isBoundPlan(next.plan) ? { ...next, version: 2 } : next;
-        await store.put(key, assertStoredWorkflow(record));
+        if (await instance(root)!==projectIdentity) throw new Error('操作期间项目目录已更换，拒绝沿用授权。');
+        await store.put(key, assertStoredWorkflow({...record,projectIdentity}));
       };
       const ask = (title, detail, showPlan) => askOnce(requestApproval, ctx, title, detail, showPlan);
-      const renderFile = (spec, shots, prefix, limit) => prepareRender(render, root, spec, shots, prefix, ctx.signal, limit);
+      const renderFile = (spec, shots, prefix, limit) => prepareRender(render, root, spec, shots, prefix, ctx.signal, limit,state,save,args.action);
+      const mode = state.delegation?.mode ?? 'smart';
       switch (args.action) {
+        case 'hold_sample':
+          await save({...state,sampleHold:true,acceptedSample:null});
+          return {held:true,needsSampleApproval:true};
+        case 'set_mode': {
+          const labels={auto:'自主：由助手决定方向、制作方案和小样自检',smart:'智能协作：用户审方案，助手可自检小样',deep:'深度协作：方向、方案、小样均由用户确认'};
+          if (!Object.hasOwn(labels,args.mode)) throw new Error('请选择 auto / smart / deep。');
+          if (mode===args.mode) return {approved:true,mode,reused:true};
+          const receipt=await ask('切换本项目的创作协作方式？',`${root}\n${labels[args.mode]}。不授权费用、外发、覆盖或发布。保留现有成果和用户指定的确认点。`);
+          if(!receipt) return {approved:false};
+          await save({...state,delegation:{mode:args.mode,receipt,projectIdentity}});
+          return {approved:true,mode:args.mode};
+        }
+        case 'save_documents': {
+          requireCreative(state);
+          const doc=await saveDocuments(root,args);
+          return {digest:doc.digest,report:planReport(inspectPlan,root,doc)};
+        }
+        case 'verify_delivery': {
+          return delivery(root,state,await evaluatePlan(root,state),ctx.signal);
+        }
         case 'status': {
           const evaluated = await evaluatePlan(root, state);
           const sample = await evaluateSample(root, state, evaluated, ctx.signal);
-          const full = fullView(state, evaluated);
+          const full = state.full ? await delivery(root,state,evaluated,ctx.signal) : null;
           const recent = pendingRunView(state);
           return {
+            mode, delegated:!!state.delegation, sampleHold:!!state.sampleHold, planHold:!!state.planHold,
+            agentReviewed:reviewed(state.review,state.sample), technical:full?.technical,
             creative: state.creative && { direction: state.creative.direction, digest: state.creative.digest },
             // Older callers read `plan`/`sample`/`full` and get null when nothing exists yet.
             plan: state.plan ? planView(state, evaluated) : null,
@@ -736,8 +820,9 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
             // Kept for older callers: the accepted sample digest, or null.
             acceptedSample: sample.accepted ? state.sample?.digest ?? null : null,
             full: full && { path: full.path, digest: full.digest },
-            ...(full ? { fullState: full.state, fullReason: full.reason } : {}),
+            ...(full ? { fullState: full.current?'current':'outdated', fullReason: full.reason,content:full.content } : {}),
             run: recent,
+            pendingRender:state.pendingRender?.file??null,
             planState: state.plan ? planView(state, evaluated).state : null,
             sampleState: state.sample ? sample.state : null,
             legacyReview: state.legacyReview ?? null,
@@ -746,29 +831,26 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
         case 'creative': {
           const direction = requireText(args.direction, 'Creative direction');
           const digest = digestText(direction);
-          if (state.creative?.digest === digest) return { approved: true, digest, reused: true };
-          const receipt = await ask('确认这个创意方向？ / Confirm this creative direction?', direction);
-          if (!receipt) return { approved: false };
+          const same=state.creative?.digest === digest && !state.creative.legacy;
+          if (same && (mode!=='deep'||state.creative.decision==='user')) return { approved: true, digest, reused: true };
+          const receipt = mode==='deep' ? await ask('确认这个创意方向？ / Confirm this creative direction?', direction) : state.delegation?.receipt??null;
+          if (!receipt && mode==='deep') return { approved: false };
           // A new creative direction starts a new approval history; the old record stays readable
           // only through the decision that replaced it.
-          await save({ ...blankState(), creative: { direction, digest, receipt },
+          await save({ ...(same?state:blankState()), sampleHold:state.sampleHold,planHold:state.planHold,delegation:state.delegation,
+            creative: { direction, digest, receipt,decision:mode==='deep'?'user':receipt?'delegated':'default-smart' },
             legacyReview: state.legacyReview ?? null });
           return { approved: true, digest };
         }
         case 'save_plan': {
           requireCreative(state);
-          requireText(args.text, 'plan.md', MAX_PLAN_BYTES);
-          const current = await loadPlan(root).catch(() => null);
-          if (current && current.digest === digestText(args.text)) {
-            return { path: projectFile(root, 'plan.md'), digest: current.digest, unchanged: true };
-          }
-          return savePlan(root, args.text);
+          throw new Error('旧版 plan.md 只读，请用 save_documents 保存三份创作文档。');
         }
         case 'read_plan':
           return loadPlan(root);
         case 'check_plan': {
           const current = await loadPlan(root);
-          return { ...planReport(inspectPlan, root, current.text), digest: current.digest };
+          return { ...planReport(inspectPlan, root, current), digest: current.digest };
         }
         case 'approve_plan': {
           const media = validateMediaDeclarations(args.media);
@@ -777,7 +859,11 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
           }
           const creative = requireCreative(state);
           const current = await loadPlan(root);
-          const report = planReport(inspectPlan, root, current.text);
+          if(!current.storyboard) throw new Error('请先提交三份创作文档。');
+          if(media && /^\s*(?:[-*]\s*)?费用与外发\s*[:：]\s*(?:无|禁止|不适用|仅本地)[。.]?\s*$/mu.test(current.plan)) throw new Error('制作方案明确无费用与外发，不能附带媒体授权。');
+          if(creative.legacy || (mode==='deep' && creative.decision!=='user')) throw new Error('请先用 creative 确认当前创意方向。');
+          if(args.shortDraft && (media || !current.storyboard)) throw new Error('完整初版仅支持三文档本地无生成授权项目。');
+          const report = planReport(inspectPlan, root, current);
           if (!report.pass) return { approved: false, report };
           const shots = approvalShots(report);
           const hasSpec = args.spec !== undefined && args.spec !== null;
@@ -788,14 +874,14 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
           let plan;
           if (hasSpec) {
             const spec = validateSpec(args.spec, root);
-            assertRecipeLayout(shots, spec, args.sampleShots, args.sampleMaxSeconds);
+            assertRecipeLayout(shots, spec, args.sampleShots, args.sampleMaxSeconds,args.shortDraft);
             const assets = await recipeAssets(root, spec, ctx.signal);
             plan = { version: 2, digest: current.digest, text: current.text, route: 'ffmpeg', spec, external: null,
               sampleShots: [...args.sampleShots], sampleMaxSeconds: args.sampleMaxSeconds ?? null,
               assets, shots, creativeDigest: creative.digest, receipt: null, approvedAt: null, bindingDigest: null };
           } else {
             const external = validateExternal(args.external);
-            assertSampleSelection(shots, args.sampleShots, args.sampleMaxSeconds, external.canvas.fps);
+            assertSampleSelection(shots, args.sampleShots, args.sampleMaxSeconds, external.canvas.fps,args.shortDraft);
             const inputs = [];
             for (const path of external.inputPaths) {
               inputs.push({ path, digest: await pinnedDigest(root, path, ctx.signal, '批准时固定的项目输入') });
@@ -805,37 +891,51 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
               sampleShots: [...args.sampleShots], sampleMaxSeconds: args.sampleMaxSeconds ?? null,
               assets: [], shots, creativeDigest: creative.digest, receipt: null, approvedAt: null, bindingDigest: null };
           }
+          plan.contract=3;
+          if(args.sampleStart!=null) {
+            const duration=selectedPlanShots(plan).reduce((n,s)=>n+s.duration,0);
+            if(!Number.isFinite(args.sampleStart)||args.sampleStart<0||args.shortDraft||!args.sampleMaxSeconds||args.sampleStart+args.sampleMaxSeconds>duration) throw new Error('小样时间窗超出选中镜头，请同时指定起点和时长。');
+            plan.sampleStart=args.sampleStart;
+          }
+          plan.mediaDeclarations=media;
+          const {width,height}=routeCanvas(plan);
+          const orientation=width===height?'方形':width>height?'横屏':'竖屏';
+          if (report.contract && (report.contract.orientation!==orientation ||
+              report.contract.audio!==(routeAudio(plan)==='none'?'无声':'有声') || routeAudio(plan)==='optional')) {
+            throw new Error('画幅或音轨与三文档不符，请明确有声或无声。');
+          }
+          if(args.shortDraft) plan.shortDraft=true;
+          if(media) await preflightPlanMedia?.({project,media});
           plan.bindingDigest = bindingDigestOf(plan);
           const previous = state.plan;
           const sameMediaScope = stableJson(previous?.mediaDeclarations ?? null) === stableJson(media);
-          if (previous && isBoundPlan(previous) && previous.bindingDigest === plan.bindingDigest && sameMediaScope) {
+          if (!state.planHold && (mode==='auto'||previous?.decision==='user') && previous && isBoundPlan(previous) && previous.bindingDigest === plan.bindingDigest && sameMediaScope) {
             // Same snapshot, same route, same sample scope, same media declarations: already approved.
             return { approved: true, digest: current.digest, route: plan.route, needsUser: false, reused: true,
-              ...(previous.media ? { media: previous.media } : {}),
+              ...(previous.media ? { media: previous.media.map(({remaining,state,needsReconciliation,...fixed})=>fixed) } : {}),
               note: '同一方案正文、同一制作范围、同一样片选择与同一媒体范围：沿用这次批准。' };
           }
           const legacy = Boolean(previous) && !isBoundPlan(previous);
           const detail = approvalDetail(current, plan, media);
-          const receipt = await ask('批准这个完整方案版本并制作小样？ / Approve this plan version for sample production?', detail, true);
+          const delegated=mode==='auto' && !media && !state.planHold;
+          const receipt = delegated ? state.delegation.receipt : await ask('批准这个完整方案版本并制作小样？ / Approve this plan version for sample production?', detail, true);
           if (!receipt) {
-            if (legacy) {
-              await save({ ...state, legacyReview: {
-                planDigest: previous.digest ?? null, askedAt: new Date().toISOString(), declined: true } });
-            }
+            await save({ ...state, planHold:true, ...(legacy?{legacyReview: {
+                planDigest: previous.digest ?? null, askedAt: new Date().toISOString(), declined: true }}:{}) });
             return { approved: false };
           }
-          if ((await loadPlan(root)).digest !== current.digest) throw new Error('plan.md changed while awaiting approval.');
+          if ((await loadPlan(root)).digest !== current.digest || await instance(root)!==projectIdentity) throw new Error('plan.md changed while awaiting approval.');
           // 同一条批准收据顺带签发媒体授权：用户批准的就是问题正文里写明的型号、用途与上限。
           const mediaGrants = media
             ? await mintPlanMedia({ project, receipt, media, planDigest: current.digest, execution: ctx })
             : null;
-          const approved = { ...plan, receipt, approvedAt: receipt.at,
+          const approved = { ...plan, receipt, decision:delegated?'delegated':'user', approvedAt: new Date().toISOString(),
             ...(media ? { mediaDeclarations: media, media: mediaGrants } : {}) };
           approved.bindingDigest = bindingDigestOf(approved);
           await assertPinnedInputs(root, approved, ctx.signal);
-          await save({ ...state, creative, plan: approved,
+          await save({ ...state, creative, plan: approved,planHold:false,
             ...(legacy ? { legacyReview: { planDigest: previous.digest ?? null, askedAt: receipt.at, declined: false } } : {}) });
-          return { approved: true, digest: current.digest, route: plan.route, needsUser: true,
+          return { approved: true, digest: current.digest, route: plan.route, needsUser: !delegated,delegated,
             ...(mediaGrants ? { media: mediaGrants } : {}),
             ...(legacy ? { recheckedLegacy: true } : {}) };
         }
@@ -854,7 +954,7 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
             const lastRecipe = state.sample?.bindingDigest === plan.bindingDigest ? state.sample.spec : spec;
             spec = validateSpec(revisedRecipe(lastRecipe, args.changes), root);
           }
-          const execution = executionDigestOf(plan);
+          const execution = executionDigestOf({...plan,spec});
           const media = await renderFile(spec, plan.sampleShots, 'sample', plan.sampleMaxSeconds ?? undefined);
           const after = await requireApprovedPlan(root, state);
           if (after.bindingDigest !== plan.bindingDigest) {
@@ -865,25 +965,51 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
             executionDigest: execution,
             width: routeCanvas(plan).width, height: routeCanvas(plan).height, fps: routeCanvas(plan).fps,
             audio: routeAudio(plan), runId: null };
-          await save({ ...state, sample, acceptedSample: null });
-          return { ...media, project: root, needsSampleApproval: true };
+          await save({ ...state, sample, acceptedSample: null,review:null,pendingRender:null });
+          return { ...media,planDigest:plan.digest, project: root, needsSampleApproval: !!state.sampleHold||mode==='deep' };
+        }
+        case 'review_full': {
+          const check=await delivery(root,state,await evaluatePlan(root,state),ctx.signal);
+          if (!check.current || typeof args.passed!=='boolean') throw new Error('需要当前可用全片和明确的审核判断。');
+          const evidenceIds=await verifyEvidence(root,check.digest,args.evidenceIds,{visual:true});
+          const fullReview={digest:check.digest,bindingDigest:state.full.bindingDigest,evidenceIds,passed:args.passed,
+            findings:requireText(args.findings,'findings'),at:new Date().toISOString()};
+          await save({...state,fullReview});
+          return {passed:args.passed,planDigest:check.planDigest,userAccepted:null};
+        }
+        case 'review_sample': {
+          const sample=await requireSample(root,state,ctx.signal);
+          await assertPinnedInputs(root,state.plan,ctx.signal);
+          if(typeof args.passed!=='boolean') throw new Error('请明确自检结果。');
+          const findings=requireText(args.findings,'findings');
+          const evidenceIds=await verifyEvidence(root,sample.digest,args.evidenceIds,{visual:args.passed});
+          const review={digest:sample.digest,bindingDigest:sample.bindingDigest,passed:args.passed,findings,evidenceIds,at:new Date().toISOString()};
+          const needsSampleApproval=mode==='deep'||!!state.sampleHold;
+          const promote=!needsSampleApproval && args.passed && state.plan.shortDraft;
+          await save({...state,review,...(!args.passed?{acceptedSample:null}:{}),...(promote?{full:{...sample,sampleDigest:sample.digest}}:{})});
+          return {passed:args.passed,needsSampleApproval,promoted:!!promote};
         }
         case 'approve_sample': {
           const sample = await requireSample(root, state, ctx.signal);
           await assertPinnedInputs(root, state.plan, ctx.signal);
-          if (state.acceptedSample?.digest === sample.digest && state.acceptedSample?.bindingDigest === sample.bindingDigest) {
+          await requireReview(root,state.review,sample);
+          if (!state.sampleHold && state.acceptedSample?.digest === sample.digest && state.acceptedSample?.bindingDigest === sample.bindingDigest) {
             return { approved: true, path: sample.path, reused: true };
           }
           const detail = `项目 / Project: ${root}\n小样 / Sample: ${sample.path}\n方案 / Plan: ${state.plan.digest}\n`
             + `小样校验 / Sample SHA-256: ${sample.digest}\n`
             + (sample.route === 'external' ? `路线 / Route: 自选本机 · ${state.plan.external.engine}\n` : '')
             + '\n认可后将允许制作完整成片。Approval allows full production.';
+          // Persist the hold before asking: a cancelled question or Host restart must not release it.
+          await save({...state,sampleHold:true,acceptedSample:null});
           const receipt = await ask('认可当前小样并开始全片制作？ / Accept this sample and allow full production?', detail);
           if (!receipt) return { approved: false };
           const confirmed = await requireSample(root, state, ctx.signal);
           await assertPinnedInputs(root, state.plan, ctx.signal);
-          await save({ ...state, acceptedSample: { digest: confirmed.digest, planDigest: confirmed.planDigest,
-            bindingDigest: confirmed.bindingDigest, path: confirmed.path, runId: confirmed.runId ?? null, receipt } });
+          await requireReview(root,state.review,confirmed);
+          await save({ ...state, sampleHold:false,acceptedSample: { digest: confirmed.digest, planDigest: confirmed.planDigest,
+            bindingDigest: confirmed.bindingDigest, path: confirmed.path, runId: confirmed.runId ?? null, receipt },
+            ...(state.plan.shortDraft?{full:{...confirmed,sampleDigest:confirmed.digest}}:{}) });
           return { approved: true, path: confirmed.path };
         }
         case 'render_full':
@@ -906,7 +1032,7 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
             requireText(args.feedback, 'User feedback');
             spec = validateSpec(revisedRecipe(spec, args.changes), root);
           }
-          const execution = executionDigestOf(plan);
+          const execution = executionDigestOf({...plan,spec});
           const media = await renderFile(spec, undefined, 'video');
           const after = await requireAcceptedSample(root, state, ctx.signal);
           if (after.digest !== sample.digest) throw new Error('渲染期间样片变了，这次结果没有记为完整成片。');
@@ -916,8 +1042,8 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
           await assertPinnedInputs(root, plan, ctx.signal);
           const full = { ...media, spec, route: 'ffmpeg', planDigest: plan.digest, bindingDigest: plan.bindingDigest,
             sampleDigest: sample.digest, executionDigest: execution, runId: null };
-          await save({ ...state, full });
-          return { ...media, project: root };
+          await save({ ...state, full,pendingRender:null,fullReview:null });
+          return { ...media,planDigest:plan.digest, project: root };
         }
         case 'prepare_run': {
           const plan = await requireApprovedPlan(root, state);
@@ -955,6 +1081,7 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
             runId,
             stage,
             status: 'pending',
+            sampleStart:stage==='sample'?plan.sampleStart??0:0,
             planDigest: plan.digest,
             bindingDigest: plan.bindingDigest,
             executionDigest: execution,
@@ -1060,7 +1187,7 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
               supersededAt: new Date().toISOString() }) });
             throw new Error('外部成片时长与这个阶段按镜头推导的期望相差过大，没有更新当前状态；重新 prepare_run。');
           }
-          const artifact = { path: run.outputPath, digest: published, durationSec, source, sourceDigest,
+          const artifact = { path: run.outputPath, digest: published, planDigest:plan.digest, durationSec, source, sourceDigest,
             verified: result.verified, runId, bindingDigest: plan.bindingDigest, at: new Date().toISOString() };
           const completed = { ...run, status: 'completed', artifact, completedAt: artifact.at };
           if (run.stage === 'sample') {
@@ -1068,8 +1195,8 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
               width: run.expectation.width, height: run.expectation.height, fps: run.expectation.fps,
               audio: run.expectation.audio, planDigest: plan.digest, bindingDigest: plan.bindingDigest,
               route: 'external', executionDigest: run.executionDigest, runId, verified: result.verified };
-            await save({ ...state, sample, acceptedSample: null, runs: withRun(state.runs, completed) });
-            return { ...artifact, stage: 'sample', needsSampleApproval: true,
+            await save({ ...state, sample, acceptedSample: null, review:null, runs: withRun(state.runs, completed) });
+            return { ...artifact, stage: 'sample', needsSampleApproval: !!state.sampleHold||mode==='deep',
               outputPath: artifact.path, expectation: run.expectation, project: root };
           }
           const full = { path: artifact.path, digest: artifact.digest, durationSec,
@@ -1088,7 +1215,7 @@ export function createWorkflow({ store, requestApproval, inspectPlan, validateSp
 }
 
 function approvalDetail(current, plan, media = null) {
-  const sampleLine = `小样镜头 / Sample shots: ${plan.sampleShots.join(', ')}`
+  const sampleLine = `小样镜头 / Sample shots: ${plan.sampleShots.join(', ')}（从 ${plan.sampleStart??0} 秒开始）`
     + (plan.sampleMaxSeconds === null ? '' : `，最长 ${plan.sampleMaxSeconds} 秒`);
   const mediaBlock = mediaDetail(media);
   if (plan.route === 'external') {

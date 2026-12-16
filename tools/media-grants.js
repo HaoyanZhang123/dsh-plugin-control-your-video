@@ -8,12 +8,12 @@
  *
  * 费用按保守占用记账：派发前把 provider.estimate 的估价记成这笔操作的 reservation，
  * 完成后也不退还（没有确定退款金额）。派发结果不明时占用保留，grant 转入需对账状态，
- * 之后该 grant 不再派发。旧的 executeOneMediaRequest / generate_one_asset 一次性语义
- * 不受影响，本文件不改动任何他人文件。
+ * 之后本项目暂停新派发。独立单次请求与累计授权使用同一操作账本。
  */
 
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { lstat, mkdir, rmdir } from 'node:fs/promises';
 import { askOnce, digestText } from './workflow.js';
 import { discoverMediaModels } from './capabilities.js';
 
@@ -116,10 +116,28 @@ function saveRecord(store, root, record) {
 
 async function locked(root, operation) {
   const key = keyOf(root);
-  if (busy.has(key)) throw new Error('Another media operation is running for this project.');
+  const conflict = () => new Error('Another media operation is running for this project. After interruption reconcile before unlocking.');
+  if (busy.has(key)) throw conflict();
   busy.add(key);
+  // Fence separate module instances and local processes. Never auto-expire a lock
+  // while a remote generation might still be running. Only remove our own empty dir.
+  const lock = join(root, '.cyv-media.lock');
   try {
-    return await operation();
+    const info = await lstat(root, { bigint: true });
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Expected an ordinary project directory.');
+    try { await mkdir(lock); }
+    catch (error) {
+      if (error.code === 'EEXIST') throw conflict();
+      throw new Error('Cannot acquire media project lock.');
+    }
+    const own = await lstat(lock, { bigint: true });
+    try { return await operation(); }
+    finally {
+      const current = await lstat(lock, { bigint: true }).catch(() => null);
+      if (current?.dev === own.dev && current.ino === own.ino && current.birthtimeNs === own.birthtimeNs) {
+        await rmdir(lock).catch(() => {});
+      }
+    }
   } finally {
     busy.delete(key);
   }
@@ -160,7 +178,7 @@ function assertGrant(id, grant) {
 }
 
 function assertOperation(operationId, operation, grants) {
-  if (!OPERATION_ID.test(operationId) || RESERVED.has(operationId) || !plain(operation)) {
+  if (!OPERATION_ID.test(operationId) || RESERVED.has(operationId) || !plain(operation) || operation.operationId !== operationId) {
     throw new Error('Invalid media approval record: operation.');
   }
   if (!Object.hasOwn(grants, operation.grantId)) throw new Error('Media approval record: operation without its grant.');
@@ -199,9 +217,9 @@ export function assertStoredMediaGrant(value) {
 }
 
 function blockedError(grantId, detail) {
-  return new Error(`Media approval ${grantId} is blocked pending reconciliation: ${detail} `
-    + 'No further request is dispatched for this approval until the held cost and any provider charge '
-    + 'are reconciled outside this tool.');
+  return Object.assign(new Error(`Media approval ${grantId} is blocked pending reconciliation: ${detail} `
+    + 'No new project dispatch until the held cost and any provider charge are reconciled outside this tool.'),
+    { code: 'E_RECONCILE' });
 }
 
 /** 结果不明：保留占用、把 grant 转入需对账状态；返回要抛出的错误。 */
@@ -224,7 +242,7 @@ async function markUnknown({ store, root, record, grantId, operationId, reason, 
   } catch {
     persisted = false;
   }
-  return blockedError(grantId, `operation ${operationId} (${reason}) reserved ${operation.reserved} ${grant.currency}. `
+  return blockedError(grantId, `provider request ${operation.artifactKey} (${reason}) reserved ${operation.reserved} ${grant.currency}. `
     + detail + (persisted ? '' : ' The block could not be persisted and is enforced in this process only.'));
 }
 
@@ -271,7 +289,19 @@ function sameScope(grant, fields) {
     && grant.currency === fields.currency && grant.purpose === fields.purpose;
 }
 
-function summary(grant) {
+// Different approval sources never reuse each other's receipts. Same-scope
+// cumulative decisions share all holds; a one-shot has its own explicit ceiling.
+function heldFor(record, grant) {
+  if (grant.mintedFrom === 'single') return grant.spent;
+  return Object.values(record.grants).reduce((sum, item) =>
+    sum + (item.mintedFrom !== 'single' && sameScope(grant, item) ? item.spent : 0), 0);
+}
+
+function remainingFor(record, grant) {
+  return Math.max(0, grant.costLimit - heldFor(record, grant));
+}
+
+function summary(record, grant) {
   return {
     approved: true,
     grantId: grant.id,
@@ -281,7 +311,7 @@ function summary(grant) {
     costLimit: grant.costLimit,
     purpose: grant.purpose,
     state: grant.state,
-    remaining: grant.costLimit - grant.spent,
+    remaining: remainingFor(record, grant),
     ...(grant.planDigest ? { planBound: true } : {}),
     ...(grant.state === 'needs_reconciliation' ? { needsReconciliation: true } : {}),
   };
@@ -290,22 +320,21 @@ function summary(grant) {
 function readScope(store, root, fields) {
   return readRecord(store, root).then(record => ({
     record,
-    existing: Object.values(record.grants).find(grant => sameScope(grant, fields)) ?? null,
+    existing: Object.values(record.grants).find(grant => !grant.mintedFrom && !grant.planDigest && sameScope(grant, fields)) ?? null,
   }));
 }
 
 /** 新建或更新一条 grant。调用方负责先问过用户、拿到收据。 */
-async function writeGrant({ store, root, record, existing, fields, costLimit, receipts, planDigest, mintedFrom }) {
+async function writeGrant({ store, root, record, existing, fields, costLimit, receipts }) {
   const grant = existing
     ? { ...existing, costLimit, receipts, updatedAt: new Date().toISOString() }
     : {
       id: randomUUID(), ...fields, costLimit, receipts, spent: 0, state: 'active',
       createdAt: new Date().toISOString(),
-      ...(planDigest ? { planDigest } : {}),
-      ...(mintedFrom ? { mintedFrom } : {}),
     };
-  await saveRecord(store, root, { ...record, grants: { ...record.grants, [grant.id]: grant } });
-  return summary(grant);
+  const next = { ...record, grants: { ...record.grants, [grant.id]: grant } };
+  await saveRecord(store, root, next);
+  return summary(next, grant);
 }
 
 /** 校验一条媒体声明：字段、货币、上限，以及宿主是否真的配置了这个型号。 */
@@ -322,8 +351,9 @@ function mediaFields(input, providers) {
   if (!Number.isSafeInteger(input.costLimit) || input.costLimit < 0) {
     throw new Error('Set the cumulative spending ceiling in the smallest currency unit.');
   }
+  if (/[\u0000-\u001f\u007f]/.test(fields.provider + fields.model)) throw new Error('Invalid media model label.');
   const configured = discoverMediaModels(Array.isArray(providers) ? providers : []);
-  if (!configured.some(entry => entry.provider === fields.provider && entry.model === fields.model)) {
+  if (configured.filter(entry => entry.provider === fields.provider && entry.model === fields.model).length !== 1) {
     throw new Error('No matching media model is configured by the Host.');
   }
   return { fields, costLimit: input.costLimit };
@@ -331,7 +361,7 @@ function mediaFields(input, providers) {
 
 /**
  * 新动作 approve_media：先问模型与用途（含数据范围说明），再单独问累计费用上限。
- * 同范围再次批准只上调上限、沿用原 grant 与已占用费用；范围不变则不重复询问。
+ * 同范围再次批准沿用原 grant 与已占用费用；范围不变则不重复询问。
  */
 export async function approveMediaGrant({ project, args = {}, execution, requestApproval, providers = [], store }) {
   if (typeof requestApproval !== 'function') throw new Error('Approvals require the Host question service.');
@@ -343,13 +373,11 @@ export async function approveMediaGrant({ project, args = {}, execution, request
 
   return locked(root, async () => {
     const { record, existing } = await readScope(store, root, fields);
+    if (existing?.state === 'needs_reconciliation') return { ...summary(record, existing), reused: true };
+    const held = heldFor(record, fields);
+    if (costLimit < held) throw new Error(`This scope already holds ${held} ${fields.currency}; set a sufficient cumulative ceiling.`);
     if (existing) {
-      if (existing.state !== 'active') return { ...summary(existing), reused: true };
-      if (existing.costLimit === costLimit) return { ...summary(existing), reused: true };
-      if (costLimit < existing.spent) {
-        throw new Error(`This approval already holds ${existing.spent} ${existing.currency}; `
-          + 'the ceiling cannot be set below the cost already committed.');
-      }
+      if (existing.costLimit === costLimit) return { ...summary(record, existing), reused: true };
       const receipts = await askScope(requestApproval, execution, { ...fields, costLimit });
       if (!receipts) return { approved: false };
       const updated = await writeGrant({ store, root, record, existing, fields, costLimit, receipts });
@@ -376,12 +404,23 @@ export async function approveMediaGrant({ project, args = {}, execution, request
  * 多出来的一条保护：grant 记住批准时的方案摘要（planDigest），方案改动后它不能再派发，
  * 必须用新方案重新批准。这一条把"批准方案"与"能花这笔钱"绑在同一个版本上。
  */
-export async function approveMediaFromReceipt({
-  project, declaration = {}, execution, providers = [], store, receipt, planDigest, mintedFrom = 'plan-approval',
-}) {
+export function checkPlanMedia(media, providers) {
+  if (!Array.isArray(media) || !media.length || media.length > 8) throw new Error('Expected 1–8 media scopes.');
+  const scopes = [];
+  for (const declaration of media) {
+    assertNoUpload(declaration);
+    const scope = mediaFields(declaration, providers);
+    if (scopes.some(other => sameScope(other.fields, scope.fields))) throw new Error('Duplicate media scope.');
+    scopes.push(scope);
+  }
+  return scopes;
+}
+
+// Stage immutable grants in a single Host write. The current plan is the ONLY
+// activation pointer. A failed plan commit leaves no reachable new permission.
+export async function stagePlanMedia({ project, media, execution, providers = [], store, receipt, planDigest }) {
   requireStore(store);
   assertLive(execution);
-  assertNoUpload(declaration);
   const root = rootOf(project);
   if (!plain(receipt) || typeof receipt.questionId !== 'string' || !receipt.questionId) {
     throw new Error('Plan-bound media authorization needs the Host receipt of the plan approval.');
@@ -390,40 +429,41 @@ export async function approveMediaFromReceipt({
   const base = {};
   for (const field of derived) base[field] = receipt[field];
   assertReceipt({ kind: RECEIPT_KINDS[0], ...base });
-  const { fields, costLimit } = mediaFields(declaration, providers);
+  const scopes = checkPlanMedia(media, providers);
+  if (typeof planDigest !== 'string' || !HEX.test(planDigest)) throw new Error('Missing current plan digest.');
   const receipts = RECEIPT_KINDS.map(kind => ({ kind, ...base }));
-  const binding = HEX.test(planDigest ?? '') ? planDigest : undefined;
-
   return locked(root, async () => {
-    const { record, existing } = await readScope(store, root, fields);
-    if (existing) {
-      if (existing.state !== 'active' || existing.costLimit === costLimit) {
-        return { ...summary(existing), reused: true };
-      }
-      if (costLimit < existing.spent) {
-        throw new Error(`This approval already holds ${existing.spent} ${existing.currency}; `
-          + 'the ceiling cannot be set below the cost already committed.');
-      }
-      const updated = await writeGrant({ store, root, record, existing, fields, costLimit, receipts });
-      return { ...updated, reused: true, updated: true };
-    }
-    return writeGrant({
-      store, root, record, existing: null, fields, costLimit, receipts, planDigest: binding, mintedFrom,
+    const record = await readRecord(store, root);
+    const grants = { ...record.grants };
+    const result = scopes.map(({ fields, costLimit }) => {
+      const held = heldFor(record, fields);
+      if (costLimit < held) throw new Error(`This scope already holds ${held} ${fields.currency}.`);
+      const grant = { id: randomUUID(), ...fields, costLimit, receipts, spent: 0, state: 'active',
+        createdAt: new Date().toISOString(), planDigest, mintedFrom: 'plan-approval' };
+      grants[grant.id] = grant;
+      return summary(record, grant);
     });
+    execution.signal?.throwIfAborted();
+    await saveRecord(store, root, { ...record, grants });
+    return result;
   });
 }
 
+export async function approveMediaFromReceipt(input) {
+  return (await stagePlanMedia({ ...input, media: [input.declaration] }))[0];
+}
+
 function scopeMismatch(grant, provided) {
-  if (grant.provider !== provided.provider) return `This approval covers provider ${grant.provider}.`;
-  if (grant.model !== provided.model) return `This approval covers model ${grant.model}.`;
+  if (grant.provider !== provided.provider) return 'This approval covers a different provider.';
+  if (grant.model !== provided.model) return 'This approval covers a different model.';
   if (grant.currency !== provided.currency) return `This approval covers ${grant.currency}.`;
   if (grant.purpose !== provided.purpose) {
-    return `This approval is for purpose "${grant.purpose}"; another purpose needs its own authorization.`;
+    return 'This approval is scoped; another purpose needs its own authorization.';
   }
   return null;
 }
 
-function replay(operation, grant) {
+function replay(record, operation, grant) {
   return {
     path: operation.path,
     provider: grant.provider,
@@ -434,7 +474,7 @@ function replay(operation, grant) {
     currency: grant.currency,
     costLimit: grant.costLimit,
     reserved: operation.reserved,
-    remaining: grant.costLimit - grant.spent,
+    remaining: remainingFor(record, grant),
     replayed: true,
   };
 }
@@ -443,7 +483,8 @@ function replay(operation, grant) {
  * 新 generate_one_asset：在已批准范围内重复调用。
  * 同一 operationId 与同一提示词回放已完成结果；参数变了明确拒绝。
  */
-export async function generateFromMediaGrant({ project, args = {}, execution, providers = [], store, saveArtifact, readArtifactDigest, resolvePlanDigest }) {
+export async function generateFromMediaGrant({ project, args = {}, execution, providers = [], store, saveArtifact,
+  readArtifactDigest, resolvePlanDigest, requestApproval, checkProject }) {
   if (typeof saveArtifact !== 'function' || typeof readArtifactDigest !== 'function') {
     throw new Error('Media dispatch requires the Host artifact writer and verifier.');
   }
@@ -453,12 +494,9 @@ export async function generateFromMediaGrant({ project, args = {}, execution, pr
   const root = rootOf(project);
   const signal = execution.signal;
 
-  const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
-  if (!GRANT_ID.test(grantId)) throw new Error('Pass the grantId returned by approve_media.');
-  const operationId = typeof args.operationId === 'string' ? args.operationId.trim() : '';
-  if (!OPERATION_ID.test(operationId) || RESERVED.has(operationId)) {
-    throw new Error('Use an operation ID of 1-64 letters, digits, dots, dashes or underscores.');
-  }
+  const single = args.grantId === undefined;
+  let grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
+  if (!single && !GRANT_ID.test(grantId)) throw new Error('Pass the grantId returned by approve_media.');
   const prompt = args.text;
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT) {
     throw new Error(`Supply the prompt text for this asset (up to ${MAX_PROMPT} characters).`);
@@ -467,17 +505,25 @@ export async function generateFromMediaGrant({ project, args = {}, execution, pr
     provider: typeof args.provider === 'string' ? args.provider.trim() : '',
     model: typeof args.model === 'string' ? args.model.trim() : '',
     currency: typeof args.currency === 'string' ? args.currency.trim() : '',
-    purpose: purposeOf(args.purpose),
+    purpose: purposeOf(single ? args.purpose ?? '独立单次素材' : args.purpose),
   };
+  const operationId = single && args.operationId === undefined
+    ? digestText(JSON.stringify([provided.provider, provided.model, provided.currency, prompt]))
+    : typeof args.operationId === 'string' ? args.operationId.trim() : '';
+  if (!OPERATION_ID.test(operationId) || RESERVED.has(operationId)) {
+    throw new Error('Use an operation ID of 1-64 letters, digits, dots, dashes or underscores.');
+  }
 
   return locked(root, async () => {
     const record = await readRecord(store, root);
-    const grant = Object.hasOwn(record.grants, grantId) ? record.grants[grantId] : null;
-    if (!grant) {
-      throw new Error('No media approval with this ID exists for this project; approvals cannot be reused across projects.');
-    }
     const promptDigest = digestText(prompt);
     const existing = Object.hasOwn(record.operations, operationId) ? record.operations[operationId] : null;
+    if (single) grantId = existing?.grantId ?? randomUUID();
+    let grant = Object.hasOwn(record.grants, grantId) ? record.grants[grantId] : null;
+    if (!single && !grant) {
+      throw new Error('No media approval with this ID exists for this project; approvals cannot be reused across projects.');
+    }
+    if (grant && single !== (grant.mintedFrom === 'single')) throw new Error('Cannot switch approval channels for this operation.');
     if (existing) {
       const sameRequest = existing.grantId === grantId && existing.promptDigest === promptDigest
         && grant.provider === provided.provider && grant.model === provided.model
@@ -491,68 +537,86 @@ export async function generateFromMediaGrant({ project, args = {}, execution, pr
         if (!HEX.test(existing.artifactDigest ?? '') || actual !== existing.artifactDigest) {
           throw new Error('The saved media asset is missing or changed. Restore that file to reuse it. The original request will not be sent again.');
         }
-        return replay(existing, grant);
+        return replay(record, existing, grant);
       }
       throw await markUnknown({
         store, root, record, grantId, operationId,
         reason: existing.state === 'dispatching' ? 'interrupted-before-result' : 'previous-unknown-outcome',
-        detail: `Operation ${operationId} was already reserved (${existing.state}).`,
+        detail: `Operation was already reserved (${existing.state}).`,
       });
     }
 
-    if (grant.state !== 'active' || blocked.has(grantId)) {
-      throw blockedError(grantId, 'this approval needs cost reconciliation first.');
+    const interrupted = Object.values(record.operations).find(operation => operation.state === 'dispatching');
+    if (interrupted) {
+      throw await markUnknown({
+        store, root, record, grantId: interrupted.grantId, operationId: interrupted.operationId,
+        reason: 'interrupted-before-result',
+        detail: 'An earlier dispatch was interrupted before a definitive result and may have reached the provider.',
+      });
     }
-    // 随方案签发的授权绑在批准时那一版方案上：方案改了，这次的"许可范围"就不再是同一件事。
-    if (grant.planDigest) {
+    const unresolved = Object.values(record.grants).find(g => g.state !== 'active' || blocked.has(g.id))
+      ?? record.grants[Object.values(record.operations).find(o => o.state === 'unknown')?.grantId];
+    if (unresolved) throw blockedError(unresolved.id, 'an earlier approval needs cost reconciliation first.');
+
+    if (single) {
+      const { fields, costLimit } = mediaFields({ ...provided, costLimit: args.costLimit }, providers);
+      const model = await askOnce(requestApproval, execution, '这项独立素材任务是否采用该模型？',
+        `${fields.provider} / ${fields.model}\n用途：${fields.purpose}\n\n以下提示词将发送到所选服务，仅限本次请求：\n${prompt}`);
+      if (!model) return { approved: false };
+      const cost = await askOnce(requestApproval, execution, '是否授权这一次外部调用的费用？',
+        `${fields.provider} / ${fields.model}\n${costLimit} ${fields.currency} 的最小货币单位。此为独立费用，不从方案累计预算扣除。`);
+      if (!cost) return { approved: false };
+      grant = { id: grantId, ...fields, costLimit, spent: 0, state: 'active', mintedFrom: 'single',
+        createdAt: new Date().toISOString(), receipts: [{ kind: RECEIPT_KINDS[0], ...model }, { kind: RECEIPT_KINDS[1], ...cost }] };
+    }
+
+    const ensureCurrent = async () => {
+      signal?.throwIfAborted();
+      await checkProject?.();
+      if (!grant.planDigest && grant.mintedFrom !== 'plan-approval') return;
+      if (!grant.planDigest) throw new Error('Missing current plan digest; reapprove the plan.');
       if (typeof resolvePlanDigest !== 'function') {
         throw new Error('This approval was issued with a plan; dispatch needs the current plan digest to verify it still applies.');
       }
-      const current = await resolvePlanDigest();
+      let current;
+      try { current = await resolvePlanDigest(grant); }
+      catch { signal?.throwIfAborted(); throw new Error('Cannot verify current plan digest or pinned inputs.'); }
       signal?.throwIfAborted();
       if (current !== grant.planDigest) {
         throw new Error('完整方案在批准后被改动，这次附带的媒体授权已失效。'
           + '用当前方案重新批准后再生成本镜素材；已花的预算仍记在原授权上。');
       }
-    }
+    };
     const mismatch = scopeMismatch(grant, provided);
     if (mismatch) throw new Error(mismatch);
-    // 上一次派发在写回结果前中断：即使换 operationId 也不能再派发。
-    const interrupted = Object.values(record.operations)
-      .find(operation => operation.grantId === grantId && operation.state === 'dispatching');
-    if (interrupted) {
-      throw await markUnknown({
-        store, root, record, grantId, operationId: interrupted.operationId,
-        reason: 'interrupted-before-result',
-        detail: 'An earlier dispatch was interrupted before a definitive result and may have reached the provider.',
-      });
-    }
+    await ensureCurrent();
+    signal?.throwIfAborted();
 
-    const adapter = (Array.isArray(providers) ? providers : [])
-      .find(entry => entry.id === grant.provider
-        && Array.isArray(entry.models) && entry.models.some(model => model.id === grant.model));
-    if (!adapter) throw new Error('This media model is not configured by the Host right now; nothing was sent.');
+    const adapters = (Array.isArray(providers) ? providers : [])
+      .filter(entry => entry.id === grant.provider && Array.isArray(entry.models) && entry.models.some(model => model.id === grant.model));
+    if (adapters.length !== 1) throw new Error('Expected one unambiguous Host media model; nothing was sent.');
+    const [adapter] = adapters;
 
-    const remaining = grant.costLimit - grant.spent;
+    const remaining = remainingFor(record, grant);
     const artifactKey = randomUUID();
-    const request = {
+    const request = Object.freeze({
       operationId: artifactKey, provider: grant.provider, model: grant.model, currency: grant.currency,
       costLimit: grant.costLimit, purpose: grant.purpose, prompt,
-    };
+    });
     let estimate;
     try {
       estimate = await adapter.estimate(request, { signal });
     } catch (error) {
       signal?.throwIfAborted();
-      throw new Error('The media cost estimate failed, so nothing was sent and no budget was held; this approval can be retried.', { cause: error });
+      throw new Error('The media cost estimate failed. Generation was not started and no budget was held.');
     }
     signal?.throwIfAborted();
     if (!Number.isSafeInteger(estimate) || estimate < 0) {
-      throw new Error('The media cost estimate could not be verified, so nothing was sent and no budget was held.');
+      throw new Error('The media cost estimate could not be verified. Generation was not started and no budget was held.');
     }
     if (estimate > remaining) {
       throw new Error(`The estimated cost ${estimate} ${grant.currency} exceeds the remaining budget `
-        + `${remaining} ${grant.currency} of this approval; nothing was sent.`);
+        + `${remaining} ${grant.currency} of this approval; generation was not started.`);
     }
 
     // Record the reservation and provider request ID in one durable write before dispatch.
@@ -570,9 +634,11 @@ export async function generateFromMediaGrant({ project, args = {}, execution, pr
     await saveRecord(store, root, reserved);
 
     try {
+      await ensureCurrent();
       signal?.throwIfAborted();
     } catch (error) {
-      await saveRecord(store, root, record).catch(() => {});
+      try { await saveRecord(store, root, record); }
+      catch { throw blockedError(grantId, 'Generation not started; reservation release was not confirmed.'); }
       throw error;
     }
 
@@ -615,7 +681,8 @@ export async function generateFromMediaGrant({ project, args = {}, execution, pr
         store, root, record: reserved, grantId, operationId, reason: 'record',
         detail: 'The artifact was saved but its completion record could not be written.',
       });
-      throw new Error(`${error.message} Saved artifact: ${path}`, { cause: error });
+      if (/^assets\/generated-[0-9a-f-]{36}\.(png|jpg|mp4|wav)$/.test(path)) error.message += ` Saved artifact: ${path}`;
+      throw error;
     }
 
     const current = completed.grants[grantId];
@@ -629,7 +696,7 @@ export async function generateFromMediaGrant({ project, args = {}, execution, pr
       currency: current.currency,
       costLimit: current.costLimit,
       reserved: estimate,
-      remaining: current.costLimit - current.spent,
+      remaining: remainingFor(completed, current),
       replayed: false,
     };
   });

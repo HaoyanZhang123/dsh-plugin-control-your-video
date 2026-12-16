@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createWorkflow, digestText } from '../tools/workflow.js';
 import { executeOneMediaRequest } from '../tools/capabilities.js';
+import { documentFixture } from './document-fixture.js';
 
 const canvas = { width: 640, height: 360, fps: 24 };
 const shots = [{ id: 'S01', duration: 1, text: 'one' }, { id: 'S02', duration: 2, text: 'two' }];
@@ -17,7 +18,11 @@ async function fixture(t, extra = {}) {
   await mkdir(join(root, 'output'));
   await mkdir(join(root, 'work'));
   const saved = new Map();
-  const store = { get: key => saved.get(key), put: async (key, value) => { saved.set(key, value); } };
+  let failPublication=false;
+  const store = { get: key => saved.get(key), put: async (key, value) => {
+    if(failPublication && value.full && !value.pendingRender) throw new Error('simulated host write failure');
+    saved.set(key, value);
+  } };
   const questions = [];
   const produced = [];
   const externalCalls = [];
@@ -34,7 +39,7 @@ async function fixture(t, extra = {}) {
   const render = async ({ spec: recipe, shotIds, outputPath }) => {
     await writeFile(join(root, outputPath), JSON.stringify({ recipe, shotIds }), { flag: 'wx' });
     produced.push({ recipe, shotIds, outputPath });
-    return { duration: 3 };
+    return { duration: 3, verified:{container:'mp4'}, sha256:digestText(JSON.stringify({ recipe, shotIds })) };
   };
   const registerExternal = async ({ projectRoot, sourcePath, outputPath, expectation }) => {
     externalCalls.push({ sourcePath, outputPath, expectation });
@@ -62,6 +67,7 @@ async function fixture(t, extra = {}) {
   const projectKey = () => digestText(process.platform === 'win32' ? root.toLowerCase() : root);
   return {
     root, saved, questions, produced, externalCalls, context, planShots, projectKey,
+    failPublication:value=>{failPublication=value;},
     invoke: (action, args = {}, caller = context) => workflow({ root }, { ...args, action }, caller),
     reply: value => { reply = value; },
     hold: value => {
@@ -73,9 +79,109 @@ async function fixture(t, extra = {}) {
   };
 }
 
+const documents=documentFixture();
+documents.plan=documents.plan.replace('费用与外发：无','费用与外发：按审批明细发送提示词');
+async function review(f, passed=true) {
+  const {sample}=await f.invoke('status');
+  const dir=join(f.root,'work','evidence');
+  await mkdir(dir,{recursive:true});
+  const bytes=Buffer.from('89504e470d0a1a0a','hex');
+  await writeFile(join(dir,'proof.png'),bytes);
+  await writeFile(join(dir,'index.json'),JSON.stringify([{id:'proof',action:'extract',file:'proof.png',status:'current',source_sha256:sample.digest,file_sha256:digestText(bytes)}]));
+  return f.invoke('review_sample',{passed,evidenceIds:['proof'],findings:'模拟画面检查'});
+}
+
+test('pending publication is adopted once, and changed bytes cannot be registered',async t=>{
+  let renders=0,replace=false;
+  const f=await fixture(t,{render:async({projectRoot,outputPath,beforePublish})=>{
+    const text=`render-${++renders}`;
+    const result={verified:{container:'mp4'},sha256:digestText(text),durationSec:1};
+    await beforePublish(result);
+    await writeFile(join(projectRoot,outputPath),replace?'changed':text,{flag:'wx'});
+    return result;
+  }});
+  await approvedPlan(f);
+  await f.invoke('render_sample');await review(f);
+  f.failPublication(true);
+  await assert.rejects(f.invoke('render_full'),/host write failure/);
+  const pending=(await f.invoke('status')).pendingRender;
+  f.restart();f.failPublication(false);
+  const full=await f.invoke('render_full');
+  assert.equal(full.path,pending);assert.equal(full.recovered,true);assert.equal(renders,2);
+  replace=true;
+  await assert.rejects(f.invoke('render_full'),{code:'E_VERIFY'});
+  assert.equal((await f.invoke('status')).full.path,pending);
+});
+
+test('default smart, legacy file read-only, user hold survives review, mode changes and restart',async t=>{
+  const f=await fixture(t);
+  assert.equal((await f.invoke('status')).mode,'smart');
+  await f.invoke('creative',{direction:'local'});
+  assert.equal(f.questions.length,0);
+  await assert.rejects(f.invoke('save_plan',{text:'old'}));
+  await writeFile(join(f.root,'plan.md'),'legacy');
+  assert.equal((await f.invoke('read_plan')).text,'legacy');
+  await assert.rejects(f.invoke('approve_plan',{spec,sampleShots:[1]}));
+  await f.invoke('save_documents',documents);
+  await f.invoke('approve_plan',{spec,sampleShots:[1]});
+  const sample=await f.invoke('render_sample');
+  await f.invoke('hold_sample');
+  await review(f);
+  f.reply(false);
+  assert.equal((await f.invoke('approve_sample')).approved,false);
+  f.reply(true);
+  await f.invoke('set_mode',{mode:'auto'});
+  f.restart();
+  assert.equal((await f.invoke('status')).sample.digest,sample.digest);
+  await review(f);
+  await assert.rejects(f.invoke('render_full'));
+  await f.invoke('approve_sample');
+  await f.invoke('render_full');
+  await review(f,false);
+  assert.equal((await f.invoke('verify_delivery')).current,false);
+});
+for (const mode of ['auto','smart','deep']) test(`delegation ${mode}: approvals remain distinct`,async t=>{
+  let grants=0;
+  const f=await fixture(t,{mintPlanMedia:async()=>{grants++;return [];}});
+  await f.invoke('set_mode',{mode});
+  await f.invoke('creative',{direction:'local'});
+  await assert.rejects(f.invoke('save_plan',{text:'old'}));
+  const plan=await f.invoke('save_documents',documents);
+  assert.ok(plan.report.pass,JSON.stringify(plan.report));
+  const options={spec,sampleShots:[1]};
+  await f.invoke('approve_plan',options);
+  assert.equal(f.questions.length,{auto:1,smart:1,deep:3}[mode]);
+  await f.invoke('render_sample');
+  assert.equal((await f.invoke('set_mode',{mode})).reused,true);
+  await assert.rejects(f.invoke('render_full'));
+  await assert.rejects(f.invoke('review_sample',{findings:'no proof',passed:true,evidenceIds:[]}));
+  f.reply(false);
+  const paid=await f.invoke('approve_plan',{...options,media:[{provider:'mock',model:'image',currency:'USD',purpose:'image',costLimit:1}]});
+  assert.equal(paid.approved,false);assert.equal(grants,0);
+  assert.equal((await f.invoke('set_mode',{mode:mode==='auto'?'deep':'auto'})).approved,false);
+  assert.equal((await f.invoke('status')).mode,mode);
+  f.reply(true);
+  assert.equal((await f.invoke('status')).planHold,true);
+  await f.invoke('approve_plan',options);
+  await review(f);await f.invoke('approve_sample');
+  const full=await f.invoke('render_full');
+  assert.equal((await f.invoke('verify_delivery')).current,true);
+  await writeFile(join(f.root,full.path),'changed');
+  assert.equal((await f.invoke('verify_delivery')).technical,'tampered');
+  assert.equal((await f.invoke('status')).fullState,'outdated');
+  await f.invoke('set_mode',{mode:mode==='deep'?'smart':'deep'});
+  assert.equal((await f.invoke('status')).full.digest,full.digest);
+});
+
+async function writeDocs(f,text) {
+  const docs=documentFixture([1,2],{audio:/External route/.test(text)||text==='# Complete plan'?'有声':'无声'});
+  const prior=await f.invoke('read_plan').catch(()=>null);
+  docs.plan=docs.plan.replace('费用与外发：无','费用与外发：按审批明细发送提示词');
+  return f.invoke('save_documents',{...docs,brief:docs.brief+'\n补充：'+text.replaceAll('\n',' '),baseDigest:prior?.digest});
+}
 async function approvedPlan(f) {
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  await f.invoke('save_plan', { text: '# Complete plan\nAll shots and one selected for the sample.' });
+  await writeDocs(f,'# Complete plan\nAll shots and one selected for the sample.');
   await f.invoke('approve_plan', { spec, sampleShots: ['S01'] });
 }
 
@@ -88,7 +194,7 @@ const externalRoute = {
 
 async function externalPlan(f) {
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  await f.invoke('save_plan', { text: '# Complete plan\nExternal route, all shots.' });
+  await writeDocs(f,'# Complete plan\nExternal route, all shots.');
   await f.invoke('approve_plan', { external: externalRoute, sampleShots: ['S01'], sampleMaxSeconds: 0.5 });
 }
 
@@ -101,9 +207,10 @@ async function writeSource(f, name, bytes) {
 
 test('requires all three Host decisions and preserves the full revised video', async t => {
   const f = await fixture(t);
+  await f.invoke('set_mode',{mode:'deep'});
   await assert.rejects(f.invoke('save_plan', { text: '# Early' }), /creative direction/);
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  await f.invoke('save_plan', { text: '# Complete plan\nTest content' });
+  await writeDocs(f,'# Complete plan\nTest content');
   await assert.rejects(f.invoke('render_sample'), /还没有批准过这份方案/);
   assert.equal(f.produced.length, 0);
   f.reply(false);
@@ -116,8 +223,8 @@ test('requires all three Host decisions and preserves the full revised video', a
   const sample = await f.invoke('render_sample');
   assert.equal(sample.needsSampleApproval, true);
   assert.deepEqual(f.produced[0].shotIds, ['S01']);
-  await assert.rejects(f.invoke('render_full'), /accept the current sample/);
-  await f.invoke('approve_sample');
+  await assert.rejects(f.invoke('render_full'), /自检/);
+  await review(f); await f.invoke('approve_sample');
   f.restart();
   const full = await f.invoke('render_full');
   const revision = await f.invoke('revise_full', { feedback: 'Edit the second title', changes: [{ id: 'S02', text: 'updated' }] });
@@ -133,17 +240,17 @@ test('same shot IDs and durations with a changed plan body must be approved agai
   const f = await fixture(t);
   await approvedPlan(f);
   await f.invoke('render_sample');
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const asked = f.questions.length;
   // Same shots, same durations, different creative content and execution text.
-  await f.invoke('save_plan', { text: '# Complete plan\nAll shots, but the second shot now means something else.' });
+  await writeDocs(f,'# Complete plan\nAll shots, but the second shot now means something else.');
   const before = await f.invoke('status');
   assert.equal(before.plan.stale, true);
   assert.equal(before.plan.state, 'stale');
-  assert.match(before.plan.reason, /plan\.md 在批准后被改动/);
+  assert.match(before.plan.reason, /创作文档在批准后被改动/);
   assert.equal(before.sample.state, 'blocked');
-  await assert.rejects(f.invoke('render_sample'), /plan\.md 在批准后被改动/);
-  await assert.rejects(f.invoke('render_full'), /plan\.md 在批准后被改动/);
+  await assert.rejects(f.invoke('render_sample'), /创作文档在批准后被改动/);
+  await assert.rejects(f.invoke('render_full'), /创作文档在批准后被改动/);
   // The approval is not silently inherited from the matching shot table: the user is asked.
   const approving = await f.invoke('approve_plan', { spec, sampleShots: ['S01'] });
   assert.equal(f.questions.length, asked + 1);
@@ -158,10 +265,10 @@ test('same shot IDs and durations with a changed plan body must be approved agai
 test('rewriting the same plan text and re-approving the same scope are idempotent', async t => {
   const f = await fixture(t);
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  const written = await f.invoke('save_plan', { text: '# Complete plan\nStable body.' });
-  const again = await f.invoke('save_plan', { text: '# Complete plan\nStable body.' });
+  const written = await writeDocs(f,'# Complete plan\nStable body.');
+  const again = await writeDocs(f,'# Complete plan\nStable body.');
   assert.equal(again.digest, written.digest);
-  assert.equal(again.unchanged, true);
+  assert.equal(again.report.pass,true);
   const first = await f.invoke('approve_plan', { spec, sampleShots: ['S01'] });
   assert.equal(first.approved, true);
   const asked = f.questions.length;
@@ -170,7 +277,7 @@ test('rewriting the same plan text and re-approving the same scope are idempoten
   assert.equal(second.needsUser, false);
   assert.equal(f.questions.length, asked);
   await f.invoke('render_sample');
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const accepted = f.questions.length;
   assert.equal((await f.invoke('approve_sample')).reused, true);
   assert.equal(f.questions.length, accepted);
@@ -200,7 +307,7 @@ test('re-approving the same plan text with a new recipe or sample selection reti
   const f = await fixture(t);
   await approvedPlan(f);
   await f.invoke('render_sample');
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const firstFull = await f.invoke('render_full');
   assert.deepEqual(f.produced.at(-1).recipe.shots, shots);
 
@@ -220,7 +327,7 @@ test('re-approving the same plan text with a new recipe or sample selection reti
   // The new full render starts from the new sample's recipe, never from the earlier spec.
   await f.invoke('render_sample');
   assert.deepEqual(f.produced.at(-1).recipe.shots, recipeB.shots);
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   await f.invoke('render_full');
   assert.deepEqual(f.produced.at(-1).recipe.shots, recipeB.shots);
 
@@ -237,7 +344,7 @@ test('re-approving the same plan text with a new recipe or sample selection reti
   // Switching the same plan to a self-chosen route also retires the built-in sample.
   await mkdir(join(f.root, 'assets'));
   await writeSource(f, 'assets/source.txt', 'dependency');
-  await f.invoke('approve_plan', { external: externalRoute, sampleShots: ['S01'], sampleMaxSeconds: 0.5 });
+  await f.invoke('approve_plan', { external: {...externalRoute,audio:'none'}, sampleShots: ['S01'], sampleMaxSeconds: 0.5 });
   const afterRoute = await f.invoke('status');
   assert.equal(afterRoute.plan.route, 'external');
   assert.equal(afterRoute.sample.state, 'outdated');
@@ -259,7 +366,7 @@ test('an interrupted publication can be resumed without overwriting anything', a
   assert.deepEqual(adopted.verified, { container: 'mp4', videoCodec: 'h264' });
   assert.equal((await f.invoke('status')).sample.state, 'ready');
   // A different file already sitting at the target is never replaced.
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const fullRun = await f.invoke('prepare_run', { stage: 'full' });
   await writeFile(join(f.root, fullRun.outputPath), 'someone else', { flag: 'wx' });
   await writeSource(f, 'work/full.mp4', 'my full bytes');
@@ -273,7 +380,7 @@ test('a newly accepted sample under the same approval never reuses the earlier c
   const f = await fixture(t);
   await approvedPlan(f);
   await f.invoke('render_sample');
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   await f.invoke('render_full');
   // A local subtitle-style correction to the sample recipe, then a fresh sample is accepted.
   await f.invoke('render_sample', { feedback: 'Fix the first caption', changes: [{ id: 'S01', text: 'revised caption' }] });
@@ -281,7 +388,7 @@ test('a newly accepted sample under the same approval never reuses the earlier c
   assert.equal(revised.shots[0].text, 'revised caption');
   // The earlier complete version no longer matches the accepted sample.
   assert.equal((await f.invoke('status')).fullState, 'outdated');
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const full = await f.invoke('render_full');
   assert.equal(f.produced.at(-1).recipe.shots[0].text, 'revised caption');
   assert.notEqual(full.path, f.produced.at(-2).outputPath);
@@ -301,7 +408,7 @@ test('external route runs sample, full and revision through prepared runs', asyn
   assert.equal(sampleRun.stage, 'sample');
   assert.deepEqual(sampleRun.expectation, { width: 1280, height: 720, fps: 30, durationSec: 0.5, audio: 'required' });
   assert.match(sampleRun.outputPath, /^output\/sample-[0-9a-f-]{36}\.mp4$/);
-  assert.deepEqual(sampleRun.shots, [{ id: 'S01', durationSec: 1 }]);
+  assert.deepEqual(sampleRun.shots, [{ id: 1, durationSec: 1 }]);
   const repeated = await f.invoke('prepare_run', { stage: 'sample' });
   assert.equal(repeated.runId, sampleRun.runId);
   assert.equal(repeated.reused, true);
@@ -309,7 +416,7 @@ test('external route runs sample, full and revision through prepared runs', asyn
   await assert.rejects(f.invoke('prepare_run', { stage: 'full' }), /样片/);
   await writeSource(f, 'work/sample-a.mp4', 'external sample bytes');
   const registered = await f.invoke('register_artifact', { runId: sampleRun.runId, source: 'work/sample-a.mp4' });
-  assert.equal(registered.needsSampleApproval, true);
+  assert.equal(registered.needsSampleApproval, false);
   assert.equal(registered.digest, digestText('external sample bytes'));
   assert.ok(await readFile(join(f.root, registered.path)));
   assert.equal(f.externalCalls.at(-1).sourcePath, 'work/sample-a.mp4');
@@ -320,7 +427,7 @@ test('external route runs sample, full and revision through prepared runs', asyn
   await assert.rejects(f.invoke('register_artifact', { runId: sampleRun.runId, source: 'work/sample-b.mp4' }),
     /另一份成片/);
 
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const fullRun = await f.invoke('prepare_run', { stage: 'full' });
   assert.deepEqual(fullRun.expectation, { width: 1280, height: 720, fps: 30, durationSec: 3, audio: 'required' });
   assert.match(fullRun.outputPath, /^output\/video-[0-9a-f-]{36}\.mp4$/);
@@ -360,7 +467,7 @@ test('prepared runs detect replacement, plan changes and registration mismatches
   const sampleRun = await f.invoke('prepare_run', { stage: 'sample' });
   await writeSource(f, 'work/sample.mp4', 'sample bytes');
   await f.invoke('register_artifact', { runId: sampleRun.runId, source: 'work/sample.mp4' });
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const fullRun = await f.invoke('prepare_run', { stage: 'full' });
   await assert.rejects(f.invoke('prepare_run', { stage: 'revision', feedback: 'unused yet' }), /完整成片/);
   await writeSource(f, 'work/full.mp4', 'full bytes');
@@ -380,16 +487,16 @@ test('prepared runs detect replacement, plan changes and registration mismatches
   await assert.rejects(f.invoke('register_artifact', { runId: fullRunAgain.runId, source: '../outside.mp4' }),
     /project-relative|outside/);
   // A changed approved scope replaces the run even if the same stage is retried.
-  await f.invoke('save_plan', { text: '# Complete plan\nExternal route, re-approved body.' });
+  await writeDocs(f,'# Complete plan\nExternal route, re-approved body.');
   await f.invoke('approve_plan', { external: externalRoute, sampleShots: ['S01'], sampleMaxSeconds: 0.5 });
   await assert.rejects(f.invoke('register_artifact', { runId: fullRunAgain.runId, source: 'work/full.mp4' }),
-    /plan\.md 在批准后被改动|不同的批准范围/);
+    /创作文档在批准后被改动|不同的批准范围/);
 });
 
 test('legacy rc.4 receipts stay readable but need one explicit review', async t => {
   const f = await fixture(t);
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  const plan = await f.invoke('save_plan', { text: '# Complete plan\nLegacy body.' });
+  const plan = await writeDocs(f,'# Complete plan\nLegacy body.');
   const creative = f.saved.values().next().value.creative;
   const legacy = {
     creative,
@@ -415,26 +522,27 @@ test('legacy rc.4 receipts stay readable but need one explicit review', async t 
   await assert.rejects(f.invoke('render_sample'), /旧版本记录/);
   await assert.rejects(f.invoke('prepare_run', { stage: 'sample' }), /旧版本记录/);
 
+  await f.invoke('creative',{direction:'Intent and constraints'});
   // A declined review is recorded, and a later change of mind can still approve the same version.
   f.reply(false);
   const asked = f.questions.length;
   assert.deepEqual(await f.invoke('approve_plan', { spec, sampleShots: ['S01'] }), { approved: false });
   assert.equal(f.questions.length, asked + 1);
-  assert.equal((await f.invoke('status')).plan.state, 'legacy');
+  assert.equal((await f.invoke('status')).plan,null);
   f.reply(true);
   const rechecked = await f.invoke('approve_plan', { spec, sampleShots: ['S01'] });
-  assert.equal(rechecked.recheckedLegacy, true);
+  assert.equal(rechecked.approved,true);
   assert.equal(rechecked.needsUser, true);
   const approved = await f.invoke('status');
   assert.equal(approved.plan.state, 'approved');
   assert.equal(approved.plan.needsReview, false);
-  assert.equal(approved.legacyReview.declined, false);
+  assert.equal(approved.plan.stale,false);
 });
 
 test('approve_plan takes exactly one route and pins declared inputs', async t => {
   const f = await fixture(t);
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  await f.invoke('save_plan', { text: '# Complete plan' });
+  await writeDocs(f,'# Complete plan');
   await assert.rejects(f.invoke('approve_plan', { spec, external: externalRoute, sampleShots: ['S01'] }), /一个制作路线/);
   await assert.rejects(f.invoke('approve_plan', { sampleShots: ['S01'] }), /一个制作路线/);
   await assert.rejects(f.invoke('approve_plan', { external: { ...externalRoute, audio: 'mono' }, sampleShots: ['S01'] }),
@@ -461,7 +569,7 @@ test('membership and simultaneous operations are checked before rendering', asyn
     ...f.context, agent: { session: { header: { id: 'child', origin: 'subagent' } } },
   }), /live root/);
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  await f.invoke('save_plan', { text: '# Complete plan' });
+  await writeDocs(f,'# Complete plan for silent video');
   await assert.rejects(f.invoke('approve_plan', { spec: { canvas, shots: shots.slice(1) }, sampleShots: ['S02'] }), /every planned shot/);
   await assert.rejects(f.invoke('approve_plan', { spec, sampleShots: ['S03'] }), /unplanned/);
   let finish;
@@ -469,7 +577,7 @@ test('membership and simultaneous operations are checked before rendering', asyn
   const approval = assert.rejects(f.invoke('approve_plan', { spec, sampleShots: ['S01'] }), /plan.md changed/);
   await asked;
   await assert.rejects(f.invoke('status'), /another video operation/i);
-  await writeFile(join(f.root, 'plan.md'), '# Externally changed');
+  await writeFile(join(f.root, '创意文档.md'), '# Externally changed');
   finish();
   await approval;
 });
@@ -484,7 +592,7 @@ test('status keeps its older top-level shape while showing what is current', asy
   await approvedPlan(f);
   await f.invoke('render_sample');
   assert.equal((await f.invoke('status')).acceptedSample, null);
-  await f.invoke('approve_sample');
+  await review(f); await f.invoke('approve_sample');
   const accepted = await f.invoke('status');
   assert.equal(accepted.acceptedSample, accepted.sample.digest);
   assert.equal(accepted.sampleState, 'accepted');
@@ -518,15 +626,15 @@ test('approve_plan mints the media grant from the same approval and shows it to 
     },
   });
   await f.invoke('creative', { direction: 'Intent and constraints' });
-  await f.invoke('save_plan', { text: '# Complete plan\nAll shots.' });
+  await writeDocs(f,'# Complete plan\nAll shots.');
 
   const approved = await f.invoke('approve_plan', { spec, sampleShots: ['S01'], media: [mediaDeclaration] });
   assert.equal(approved.approved, true);
   assert.deepEqual(approved.media, [{ approved: true, grantId: 'grant-1', planBound: true }]);
   assert.equal(minted.length, 1, '只铸造一次');
-  assert.equal(minted[0].planDigest, digestText('# Complete plan\nAll shots.'));
+  assert.equal(minted[0].planDigest, (await f.invoke('read_plan')).digest);
   assert.equal(minted[0].receipt.questionId, f.questions.at(-1).id, '用的是同一条批准收据');
-  assert.equal(f.questions.length, 2, '创意 + 方案，没有第三个问题');
+  assert.equal(f.questions.length, 1, '默认智能协作只问方案');
 
   const detail = f.questions.at(-1).detail;
   assert.match(detail, /fixture \/ model-a/, '用户要能看到型号');
@@ -547,7 +655,7 @@ test('the same plan and media scope reuse the approval; a changed ceiling asks a
     },
   });
   await f.invoke('creative', { direction: 'Intent' });
-  await f.invoke('save_plan', { text: '# Plan\nOne body.' });
+  await writeDocs(f,'# Plan\nOne body.');
 
   const first = await f.invoke('approve_plan', { spec, sampleShots: ['S01'], media: [mediaDeclaration] });
   assert.equal(first.needsUser, true);
@@ -567,7 +675,7 @@ test('the same plan and media scope reuse the approval; a changed ceiling asks a
 test('malformed or unsupported media declarations fail before the user is asked', async t => {
   const f = await fixture(t);
   await f.invoke('creative', { direction: 'Intent' });
-  await f.invoke('save_plan', { text: '# Plan\nBody.' });
+  await writeDocs(f,'# Plan\nBody.');
   const asked = f.questions.length;
 
   await assert.rejects(

@@ -5,7 +5,7 @@
 <p align="center"><sub>封面由上一代构建交付的成片静帧合成，仅作示例，不是本版的界面截图。</sub></p>
 
 <h1 align="center">Control Your Video</h1>
-<p align="center">把想法、脚本或你自己的素材做成完整视频的 DeepSeek Harness 插件——三个节点由你拍板，其余交给助手。</p>
+<p align="center">把想法、脚本或自己的素材做成视频。默认由你审方案，也可选择自主创作或深度协作。</p>
 <p align="center"><a href="README.md">English</a></p>
 
 <p align="center">
@@ -16,7 +16,13 @@
   <a href="https://github.com/HaoyanZhang123/dsh-plugin-control-your-video/releases"><img src="https://img.shields.io/badge/release-v0.6.0-7fd4ff" alt="v0.6.0 发布"></a>
 </p>
 
-## 简介
+## 开发分支 · 尚未发布
+
+当前代码默认智能协作。打开项目后可在输入框下切换模式；要求先看小样时，可单独暂停，不用切换模式。完整创作采用[三文档契约](docs/三文档契约.md)，旧版单文档只读。两条正式制作路线均需要本机 FFmpeg/FFprobe。普通运行不启用研究观察；研究记录另行确认。
+
+请先看[第二轮使用与验收](docs/第二轮使用与验收.md)。以下是已发布 **0.6.0 的历史说明**，不是本分支的安装或审批规则。
+
+## 历史版本简介
 
 `control-your-video` 给 DeepSeek Harness 加上一个 **视频创作** 预设，以及一个把作品从最初想法带到交付文件的 `cyv` 工具。你决定创意方向、批准一份完整的逐镜方案、观看代表性小样并在认可后才进入全片制作。每次修订都另存完整新版，旧版原样保留。
 

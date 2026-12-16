@@ -61,6 +61,13 @@ async function main() {
   const rows = include.applyEntryPatches([], include.parseEntryYaml(fs.readFileSync(patchFile, 'utf8'))).data;
   const preset = rows.find(row => row.config?.id === 'control-your-video');
   if (!preset) throw new Error('video preset row not found');
+  const resolve = createRequire(path.join(packageDir, 'package.json')).resolve;
+  const root = rows.find(row => row.id === 'control-your-video-approval-store');
+  if (root?.name !== 'dsh-plugin-control-your-video' || resolve(root.name) !== resolve(`${root.name}/store`)
+    || !fs.existsSync(resolve(`${root.name}/client`))
+    || !preset.config.plugins.some(row => row.name === `${root.name}/tools`)) {
+    throw new Error('CYV needs a top-level client package and preset-scoped tools');
+  }
 
   const failures = [];
   const skipped = [];

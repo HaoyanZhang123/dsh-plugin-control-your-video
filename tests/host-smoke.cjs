@@ -55,7 +55,7 @@ async function main() {
     const candidateRows = [...main.config.plugins, ...research.config.plugins]
       .filter(row => row.name.startsWith('dsh-plugin-control-your-video'))
       .map(row => row.name);
-    assert.deepEqual(candidateRows.sort(), ['dsh-plugin-control-your-video'],
+    assert.deepEqual(candidateRows.sort(), ['dsh-plugin-control-your-video/tools'],
       'the video preset should add only the video plugin row, not a policy or executor row');
     assert.ok(!main.config.plugins.some(row => row.name === '@deepseek-ai/dsh-tool-registry-native'),
       'the video preset must not mount its own tool executor');
@@ -94,6 +94,7 @@ async function main() {
       'load_workspace_dependencies'];
     await ctx.plugin({ inject: ['tools'], apply(runtime) {
       for (const name of standardTools) runtime.tools.register(stubTool(name, present));
+      runtime.tools.register({...stubTool('web_search',present),parameters:{type:'object',properties:{query:{type:'string'}}}});
     } });
     const preset = {};
     const presetScope = createScope(ctx, preset);
@@ -154,36 +155,26 @@ async function main() {
     };
     assert.equal(host.tools.get('cyv', agent).name, 'cyv');
     const project = await call('create');
+    assert.equal((await call('status')).mode,'smart');
+    await call('set_mode',{mode:'deep'});
     approve = false;
     assert.equal((await call('creative', { direction: 'A test only.' })).approved, false);
     assert.equal((await run('cyv', { action: 'render_sample', project: 'host-demo' })).isError, true);
     approve = true;
     assert.equal((await call('creative', { direction: 'A test only.' })).approved, true);
-    assert.equal(questions.length, 2);
+    assert.equal(questions.length, 3);
     assert.ok(project.root.startsWith(fixture));
     assert.deepEqual(await call('media_models'), { models: [] });
     console.log('Installed DSH question service and durable store: decline and approval reached the gate through structured test answers.');
 
-    const text = `# 秩序出现
-
-全片时长：2 秒。镜头总数：2 镜。冷蓝底，金色元素从分散变成对齐。声音使用低音调测试同步。
-
-### 镜 1
-
-- 时长：1 秒
-- 画面：深蓝底上的金色条从画面边缘掠过，营造分散感。
-- 声音：低音测试音从片头开始。
-- 目的：观众先感到画面还没有稳定方向。
-- 做法：用程序动画 bars-sweep 生成 24 帧，叠加字幕「开场」，FFmpeg 编码。
-
-### 镜 2
-
-- 时长：1 秒
-- 画面：相同金色元素规整排列，保持夜蓝色底。
-- 声音：同一低音测试音延续至片尾。
-- 目的：让观众看出对齐已经完成。
-- 做法：用程序动画 grid-drift 生成 24 帧，叠加字幕「成形」，FFmpeg 编码。
-`;
+    const {documentFixture}=await import('./document-fixture.js');
+    const soundDocs=documentFixture([1,1],{audio:'有声'});
+    const inspectSample=async (projectName,root,source,invoke)=>{
+      const result=await run('evidence',{project:projectName,action:'extract',source,revision:'sample1',shot:1,t:0.5,purpose:'look'});
+      assert.equal(result.isError,false,JSON.stringify(result.content));
+      const [proof]=JSON.parse(await readFile(join(root,'work/evidence/index.json'),'utf8'));
+      await invoke('review_sample',{passed:true,findings:'模拟检查用于验证绑定',evidenceIds:[proof.id]});
+    };
     const spec = {
       version: 1, canvas: { width: 320, height: 180, fps: 24 },
       audio: { mode: 'tone', frequencyHz: 220, gainDb: -20 },
@@ -193,7 +184,50 @@ async function main() {
         text: { lines: [index ? '成形' : '开场'] },
       })),
     };
-    await call('save_plan', { text });
+    {
+    const demo = (action, args={}) => call(action,{project:'trace-demo',...args});
+    const created = await demo('create');
+    const {traceId} = await demo('start_run',{taskId:'mock-private-ID'});
+    const before = questions.length;
+    await demo('set_mode',{mode:'auto'});
+    await demo('creative',{direction:'mock-private-ID'});
+    const docs=soundDocs;
+    const saved=await demo('save_documents',docs);
+    assert.ok(saved.report.pass,JSON.stringify(saved.report.findings));
+    await demo('approve_plan',{spec,sampleShots:[1,2],shortDraft:true});
+    const draft=await demo('render_sample');
+    await run('evidence',{project:'trace-demo',action:'measure',source:draft.path,revision:'r0',shot:1,t:0,kind:'duration',purpose:'look'});
+    const [durationProof]=JSON.parse(await readFile(join(created.root,'work/evidence/index.json'),'utf8'));
+    assert.equal((await run('cyv',{project:'trace-demo',action:'review_sample',passed:true,evidenceIds:[durationProof.id],findings:'only duration'})).isError,true);
+    const frame=await run('evidence',{project:'trace-demo',action:'extract',source:draft.path,revision:'r1',shot:1,t:0.2,purpose:'look'});
+    assert.equal(frame.isError,false,JSON.stringify(frame.content));
+    const proof=JSON.parse(await readFile(join(created.root,'work/evidence/index.json'),'utf8')).find(p=>p.action==='extract');
+    await demo('review_sample',{passed:true,findings:'模拟判断，仅验证证据绑定',evidenceIds:[proof.id]});
+    await demo('review_full',{passed:true,findings:'模拟全片审核',evidenceIds:[proof.id]});
+    assert.equal(questions.length,before+1);
+    assert.equal((await demo('status')).acceptedSample,null);
+    assert.equal((await demo('finish_run',{traceId})).delivery,'ok');
+    const exported=await demo('export_run',{traceId});
+    assert.equal(exported.manifest.status,'verified');
+    assert.doesNotMatch(JSON.stringify(exported),/mock-private-ID/);
+    await demo('save_documents',{...docs,brief:docs.brief.replace('演示变化','改变目标'),baseDigest:saved.digest});
+    assert.equal((await demo('verify_delivery')).current,false);
+    assert.equal((await demo('export_run',{traceId})).manifest.status,'outdated');
+    console.log('Three documents, delegated short draft, evidence and trace revalidation passed.');
+    approve=false;
+    assert.equal((await demo('start_run',{recording:'research'})).approved,false);
+    approve=true;
+    const researchRun=await demo('start_run',{recording:'research'});
+    assert.equal((await run('cyv',{action:'read_reference',source:'docs/三文档契约.md'})).isError,false);
+    await run('web_search',{query:'MOCK_PRIVATE_INPUT'});
+    await demo('finish_run',{traceId:researchRun.traceId});
+    const researchOut=await demo('export_run',{traceId:researchRun.traceId});
+    const events=await readFile(join(created.root,researchOut.directory,'events.jsonl'),'utf8');
+    assert.match(events,/"reference_ref":"[a-f0-9]{64}"/);
+    assert.match(events,/"host_tool":"web_search"/);
+    assert.doesNotMatch(events,/MOCK_PRIVATE_INPUT|三文档契约/);
+    }
+    await call('save_documents',soundDocs);
     const inspected = await call('check_plan');
     assert.equal(inspected.pass, true, JSON.stringify(inspected.findings));
     assert.equal((await run('cyv', { action: 'render_sample', project: 'host-demo' })).isError, true);
@@ -201,6 +235,7 @@ async function main() {
     const sample = await call('render_sample');
     assert.ok(sample.duration > 0.9 && sample.duration < 1.1);
     assert.equal((await run('cyv', { action: 'render_full', project: 'host-demo' })).isError, true);
+    await inspectSample('host-demo',project.root,sample.path,call);
     assert.equal((await call('approve_sample')).approved, true);
     const full = await call('render_full');
     const revision = await call('revise_full', { feedback: '更换末镜的字幕。', changes: [{ id: 2, text: '定型' }] });
@@ -246,13 +281,7 @@ async function main() {
       assert.equal(result.isError, true, JSON.stringify(result.content));
     };
     await externalCall('creative', { direction: '本地自选程序图形，沿用既定的两镜顺序。' });
-    const externalPlan = text
-      .replace('声音使用低音调测试同步。', '全片有意使用静默。')
-      .replace('低音测试音从片头开始。', '无音轨。')
-      .replace('同一低音测试音延续至片尾。', '保持静默。')
-      .replace('用程序动画 bars-sweep 生成 24 帧，叠加字幕「开场」，FFmpeg 编码。', '以本机外部命令合成第一秒测试图形。')
-      .replace('用程序动画 grid-drift 生成 24 帧，叠加字幕「成形」，FFmpeg 编码。', '以同一外部方式生成第二秒并导出完整文件。');
-    await externalCall('save_plan', { text: externalPlan });
+    await externalCall('save_documents',documentFixture([1,1]));
     await deniedExternal('prepare_run', { stage: 'sample' });
     const external = { engine: 'allowlisted local FFmpeg fixture command outside cyv render',
       canvas: { width: 320, height: 180, fps: 24 }, audio: 'none' };
@@ -291,13 +320,17 @@ async function main() {
     assert.equal(registeredSample.verified.seekSeconds.length, 3);
     assert.deepEqual(await readFile(join(externalProject.root, 'work/preview.mp4')), sourcePreview);
     await deniedExternal('prepare_run', { stage: 'full' });
-    assert.equal((await externalCall('approve_sample')).approved, true);
+    await inspectSample('external-local',externalProject.root,registeredSample.path,externalCall);
     const fullRun = await externalCall('prepare_run', { stage: 'full' });
     assert.equal(fullRun.expectation.durationSec, 2);
     await deniedExternal('register_artifact', { runId: fullRun.runId, source: 'work/preview.mp4' });
     renderIndependently('work/complete.mp4', 2, 220);
     const registeredFull = await externalCall('register_artifact', { runId: fullRun.runId, source: 'work/complete.mp4' });
     assert.equal(registeredFull.verified.decodedFrameCount, 48);
+    const fullEvidence=await run('evidence',{project:'external-local',action:'extract',source:registeredFull.path,revision:'full2',shot:1,t:0.5,purpose:'look'});
+    assert.equal(fullEvidence.isError,false);
+    assert.equal((await externalCall('verify_delivery')).current,true);
+    assert.equal((await externalCall('status')).fullState,'current');
     const priorOutput = await readFile(join(externalProject.root, registeredFull.path));
     const revisionRun = await externalCall('prepare_run', { stage: 'revision', feedback: 'Change only the fixture animation.' });
     renderIndependently('work/revised.mp4', 2, 100);
