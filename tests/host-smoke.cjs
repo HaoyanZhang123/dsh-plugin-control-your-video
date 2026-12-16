@@ -14,11 +14,8 @@ const fromDsh = createRequire(join(installed, 'package.json'));
 const { Context } = fromDsh('@deepseek-ai/cordis');
 const { createScope, scopeTarget } = fromDsh('@deepseek-ai/dsh-scope');
 const { ToolsService } = fromDsh('@deepseek-ai/dsh-tools');
-const nativeExecutor = fromDsh('@deepseek-ai/dsh-tool-executor-native');
 const { UserQuestionService } = fromDsh('@deepseek-ai/dsh-user-questions');
-const { entryListSchema, applyEntryPatches } = fromDsh('@deepseek-ai/cordis-plugin-include');
-const fromInclude = createRequire(fromDsh.resolve('@deepseek-ai/cordis-plugin-include'));
-const yaml = fromInclude('js-yaml');
+const { parseEntryYaml, applyEntryPatches } = fromDsh('@deepseek-ai/cordis-plugin-include');
 const fromCandidate = createRequire(join(__dirname, '..', 'package.json'));
 const load = file => import(pathToFileURL(join(__dirname, '..', file)).href);
 const modulePlugin = name => {
@@ -34,8 +31,8 @@ async function main() {
   const mediaProviders = [];
   let approve = true;
   try {
-    const patch = yaml.load(await readFile(join(__dirname, '..', 'cordis.patch.yml'), 'utf8'), { schema: entryListSchema });
-    const rows = applyEntryPatches([], patch);
+    const patch = parseEntryYaml(await readFile(join(__dirname, '..', 'cordis.patch.yml'), 'utf8'));
+    const rows = applyEntryPatches([], patch).data;
     const main = rows.find(row => row.config?.id === 'control-your-video');
     const research = rows.find(row => row.config?.id === 'control-your-video-research');
     assert.ok(main && research);
@@ -60,7 +57,7 @@ async function main() {
       .map(row => row.name);
     assert.deepEqual(candidateRows.sort(), ['dsh-plugin-control-your-video'],
       'the video preset should add only the video plugin row, not a policy or executor row');
-    assert.ok(!main.config.plugins.some(row => row.name === '@deepseek-ai/dsh-tool-executor-native'),
+    assert.ok(!main.config.plugins.some(row => row.name === '@deepseek-ai/dsh-tool-registry-native'),
       'the video preset must not mount its own tool executor');
     assert.ok(!main.config.plugins.some(row => /\/policy$/.test(row.name)),
       'the video preset must not mount the legacy narrowing policy');
@@ -81,7 +78,7 @@ async function main() {
     await ctx.plugin(modulePlugin('@deepseek-ai/dsh-storage-json'), { root: join(fixture, 'isolated-host-data') });
     await ctx.plugin(modulePlugin('@deepseek-ai/dsh-storage-domain'), { backend: 'json' });
     await ctx.plugin(await load('tools/host-store.js'));
-    await ctx.plugin(nativeExecutor);
+    await ctx.plugin(modulePlugin('@deepseek-ai/dsh-tool-registry-native'));
     let host;
     await ctx.plugin({ inject: ['tools'], apply(runtime) { host = runtime; } });
     const stubTool = (name, execute) => ({ name, description: name,
