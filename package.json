@@ -3,7 +3,7 @@
   "version": "0.6.0",
   "private": true,
   "type": "module",
-  "description": "A DeepSeek Harness plugin that makes complete videos: the standard agent tool set plus a video workflow, thirteen method skills, and a local FFmpeg production route.",
+  "description": "Video creation for DeepSeek Harness with eight professional skills, selectable collaboration modes and local or external production routes.",
   "license": "MIT",
   "scripts": {
     "test": "node --test tests/*.test.js",
@@ -13,7 +13,9 @@
     "node": ">=22.3.0"
   },
   "exports": {
-    ".": "./index.js",
+    ".": "./tools/host-store.js",
+    "./tools": "./index.js",
+    "./client": "./client.js",
     "./policy": "./tools/preset-policy.js",
     "./store": "./tools/host-store.js",
     "./package.json": "./package.json",
@@ -22,6 +24,7 @@
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "skills",
     "tools",
@@ -35,6 +38,11 @@
     "LICENSE"
   ],
   "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

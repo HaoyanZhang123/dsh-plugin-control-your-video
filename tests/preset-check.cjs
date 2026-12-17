@@ -12,7 +12,6 @@ const packageDir = process.argv[3] || process.cwd();
 const dsh = createRequire(path.join(installed, 'package.json'));
 const { Context } = dsh('@deepseek-ai/cordis');
 const include = dsh('@deepseek-ai/cordis-plugin-include');
-const yaml = createRequire(dsh.resolve('@deepseek-ai/cordis-plugin-include'))('js-yaml');
 
 function stub(name) {
   const target = function () { return stub(name); };
@@ -29,7 +28,7 @@ function stub(name) {
 // Services the standard rows look up. Stubbing them lets each plugin construct so its
 // own config validation runs; production mounts the real ones.
 const SERVICE_STUBS = {
-  tools: { register() {}, guard() {}, restrict() {}, setExecutor() {}, get() {}, schemas() { return []; }, definitions() { return []; } },
+  tools: { register() {}, guard() {}, restrict() {}, setExecutor() {}, get() {}, include() {}, schemas() { return []; }, definitions() { return []; } },
   systemPrompt: {
     section() {}, tools() {}, context() {}, variable() {},
     getContextOrder() { return 0; }, getSectionOrder() { return 0; },
@@ -59,9 +58,16 @@ const SERVICE_STUBS = {
 
 async function main() {
   const patchFile = path.join(packageDir, 'cordis.patch.yml');
-  const rows = include.applyEntryPatches([], yaml.load(fs.readFileSync(patchFile, 'utf8'), { schema: include.entryListSchema }));
+  const rows = include.applyEntryPatches([], include.parseEntryYaml(fs.readFileSync(patchFile, 'utf8'))).data;
   const preset = rows.find(row => row.config?.id === 'control-your-video');
   if (!preset) throw new Error('video preset row not found');
+  const resolve = createRequire(path.join(packageDir, 'package.json')).resolve;
+  const root = rows.find(row => row.id === 'control-your-video-approval-store');
+  if (root?.name !== 'dsh-plugin-control-your-video' || resolve(root.name) !== resolve(`${root.name}/store`)
+    || !fs.existsSync(resolve(`${root.name}/client`))
+    || !preset.config.plugins.some(row => row.name === `${root.name}/tools`)) {
+    throw new Error('CYV needs a top-level client package and preset-scoped tools');
+  }
 
   const failures = [];
   const skipped = [];

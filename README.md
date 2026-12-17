@@ -5,7 +5,7 @@
 <p align="center"><sub>Cover art is composed from stills of a film delivered with an earlier build, kept as an example; it is not a screenshot of this version.</sub></p>
 
 <h1 align="center">Control Your Video</h1>
-<p align="center">A DeepSeek Harness plugin that turns an idea, a script or your own footage into a finished video — with your decision at three checkpoints, and everything else left to the assistant.</p>
+<p align="center">Create a video from an idea, a script or footage. Review the plan by default, delegate creative decisions or collaborate step by step.</p>
 <p align="center"><a href="README.zh.md">中文</a></p>
 
 <p align="center">
@@ -16,7 +16,13 @@
   <a href="https://github.com/HaoyanZhang123/dsh-plugin-control-your-video/releases"><img src="https://img.shields.io/badge/release-v0.6.0-7fd4ff" alt="Release v0.6.0"></a>
 </p>
 
-## Overview
+## Development branch · unreleased
+
+Smart collaboration is the default. Open a project to use the composer mode selector. A sample hold survives mode changes. Full projects require [three structured documents](docs/三文档契约.md); legacy single plans are read-only. Both formal production routes require FFmpeg and FFprobe. Research observation is opt-in. See the [development guide](docs/第二轮使用与验收.md).
+
+The remaining sections describe **released 0.6.0**, not this branch's approval rules or installation.
+
+## Historical overview
 
 `control-your-video` adds a **视频创作** (Video Creation) preset to DeepSeek Harness, plus a `cyv` tool that carries a video project from first idea to delivered file. You decide the creative direction, approve one complete shot-by-shot plan, watch a representative sample, and accept it before the full video is produced. Every revision is delivered as a complete new file while the old one stays where it was.
 

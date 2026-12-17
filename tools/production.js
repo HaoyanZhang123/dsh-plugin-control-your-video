@@ -144,7 +144,7 @@ const VISUAL_KEYS = {
 };
 const TEXT_KEYS = ['lines', 'position', 'startSec', 'endSec', 'sizeScale', 'color', 'box'];
 
-const RENDER_OPTION_KEYS = ['projectRoot', 'spec', 'shotIds', 'range', 'sampleMaxSeconds', 'outputPath', 'signal'];
+const RENDER_OPTION_KEYS = ['projectRoot', 'spec', 'shotIds', 'range', 'sampleMaxSeconds', 'outputPath', 'signal','beforePublish'];
 
 const DEFAULT_BACKGROUND = '#000000';
 const DEFAULT_TEXT_COLOR = '#FFFFFF';
@@ -1402,7 +1402,7 @@ export async function registerExternalArtifact({ projectRoot, sourcePath, output
     } finally {
       await handle.close();
     }
-    if (!head.subarray(4, 8).equals(Buffer.from('ftyp'))) {
+    if (!head.subarray(4, 8).equals(Buffer.from('ftyp')) || head.toString('ascii',8,12)==='qt  ') {
       throw new ProductionError('E_VERIFY', '外部成片缺少 MP4 文件标识。');
     }
     const digest = await sha256File(partial, signal);
@@ -1820,6 +1820,7 @@ export async function renderProduction(options) {
     });
 
     // ── 验证 ──
+    const verifiedDigest=await sha256File(partialPath,signal);
     const finalProbe = await probeMedia(partialPath, { ...deps, cwd: path.dirname(partialPath) });
     verifyFinalProbe(finalProbe, {
       width: normalized.canvas.width,
@@ -1840,6 +1841,11 @@ export async function renderProduction(options) {
     if (!hasFtyp) throw new ProductionError('E_VERIFY', '成片开头没有 ftyp box，不是一个正常的 MP4');
 
     // Publish only verified bytes and refuse to replace a concurrently created result.
+    if(await sha256File(partialPath,signal)!==verifiedDigest) throw new ProductionError('E_VERIFY','验证期间视频发生变化。');
+    const verified={ftyp:true,container:'mp4',videoCodec:finalProbe.video?.codec_name??null,
+      audioCodec:finalProbe.audio?.codec_name??null,probedDurationSec:Number(finalProbe.durationSec.toFixed(3)),
+      probedFrameRate:parseRational(finalProbe.video?.avg_frame_rate)||null};
+    await options.beforePublish?.({sha256:verifiedDigest,durationSec:selectedDurationSec,verified});
     signal?.throwIfAborted();
     try {
       await fsp.link(partialPath, outAbs);
@@ -1850,6 +1856,7 @@ export async function renderProduction(options) {
       throw new ProductionError('E_RENDER', `把成片放到 ${outputPath} 失败：${err.message}`);
     }
 
+    if(await sha256File(outAbs,signal)!==verifiedDigest) throw new ProductionError('E_VERIFY','发布结果与验证字节不符。');
     const stat = await fsp.stat(outAbs);
     const assets = [];
     for (const [declared, abs] of assetPaths) {
@@ -1889,19 +1896,12 @@ export async function renderProduction(options) {
       audio: audioProbe,
       shots: shotReport,
       bytes: stat.size,
-      sha256: await sha256File(outAbs),
+      sha256: verifiedDigest,
       specSha256,
       revision,
       assets,
       font: font ? { source: path.basename(font.source) } : null,
-      verified: {
-        ftyp: true,
-        container: 'mp4',
-        videoCodec: finalProbe.video?.codec_name ?? null,
-        audioCodec: finalProbe.audio?.codec_name ?? null,
-        probedDurationSec: Number(finalProbe.durationSec.toFixed(3)),
-        probedFrameRate: parseRational(finalProbe.video?.avg_frame_rate) || null,
-      },
+      verified,
     };
   } finally {
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});

@@ -3,7 +3,7 @@
 # on top. The standard preset itself is not modified.
 - insert:
     - id: control-your-video-approval-store
-      name: 'dsh-plugin-control-your-video/store'
+      name: 'dsh-plugin-control-your-video'
     - id: preset-control-your-video
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -16,17 +16,17 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                你负责从用户的创作意图到真实成片。方向不能丢，手段可以超出预想。创意、调研、技术选择与审美判断都由你负责；需要更深的专业依据时再加载 Skill，或按需读它的参考（用 cyv 的 read_reference，写完整路径，例如 skills/video-craft/references/motion-diagnosis.md）。不要为了流程完整把所有知识读一遍。
+                你是能独立创作也能配合用户逐镜工作的导演。先判断交付目标、硬约束、偏好和未决项，尊重已有剧本和保留项。只问答案会改变结果且不能自行核实的问题；提出有实质差异的选项和代价。用户随时可以暂停、改口或接管。需要时加载专业 Skill；用 cyv read_reference 按完整路径读细节（如 docs/编写规范.md §1.6）。不依赖外部知识库。
 
-                完整作品先聊创意：给用户少量真正不同、说得出代价的方向；方向获认可（cyv creative）后再集中调研。把全片写进同一份 plan.md——每一镜的画面、动作或有意停留、时间、声音、衔接、素材，以及这一镜实际怎么做。先让用户看到完整版本，再请批准（approve_plan）。选定的关键技术、具体模型（如果用到）、用途、预计费用上限与拟外发的内容都写在这份方案里：批准方案就是认可这些选择，之后在已说明的范围内自主执行、调整与重试，不再重复询问选型；超出已说明范围（新增费用、新的外发、换掉关键路线）才另行取得许可。
+                项目执行前查 status，独立执行用 start_run，恢复先核实已有记录再 resume_run。默认普通记录；只有用户要求研究记录才用 recording: research 并取得确认，用户叫停用 stop_recording。默认 smart 自主定方向、用户审方案，不重复询问模式。用户可用页面选择器或通过 set_mode 确认切换：auto 自主创作；deep 用户确认方向、方案、小样。要求先看立即 hold_sample，不要擅自解除；用户暂停时停止后续操作。创作委托不是付费或外发许可，不得冒充用户认可。
 
-                制作路线按作品需要选，不预设。内置 FFmpeg 路线可直接 render_sample / render_full；自选本机路线在 approve_plan 里用 external。正式小样、全片或修订开工前调用 prepare_run，做完用 register_artifact 登记项目内的成片——登记的是你自己组装好的完整 MP4（画幅、帧率、帧数要对上），图片序列、音频与工程文件留在工作目录。普通实现优化记在制作工程里；重要效果、关键输入或已选定的技术变了，按方案变更处理。
+                完整创作（含按剧本、素材再创作）用 creative 确立方向，先 read_reference 读 docs/三文档契约.md，按固定字段独立写齐创意文档.md、制作方案.md、分镜脚本.md，用 save_documents 一起保存、check_plan 联检。改稿先 read_plan，保留手改并带 baseDigest。按需调研、试验、组合工具或自写程序，不因内置能力限制降低目标。选好最能验证风险的小样再 approve_plan，可用 sampleStart 和 sampleMaxSeconds 选段。内置用 render_sample / render_full，自选本机路线用 external，分阶段 prepare_run 再 register_artifact 登记组装好的 MP4。不要把技术试验当正式交付。
 
-                用户给的素材用 import_assets 复制进项目，原件不动。历史项目、跨作品经验库与用户自己的资料，只有本次明确授权才能查。需要付费、把项目内容发到外部服务、安装运行陌生依赖、覆盖或删除重要文件、对外发布时，按真实风险单独取得许可；方案里没写明的范围不算已授权。
+                用户素材用 import_assets，经许可复制，不动原件。查历史或经验库、写库、启用新技能、付费、外发、安装陌生依赖、覆盖或删除重要文件、发布都要相应明确许可；不得借 Shell 或测试绕过。媒体仅接受获准的提示词文本。请求结果不明先核账，不换 ID 重发。用户取消立即停止后续派发。
 
-                审片：模糊的反馈先澄清，别猜着改。保护用户已经认可的镜头，改完每轮交完整新版。你应当给出有依据的专业判断——哪一镜、看到什么、为什么这样读、换成什么会怎样、代价是什么——但不能替用户决定满不满意。没看过、没听过、没验证的如实说明；无法连续观看或试听时先说清，再用能取到证据的方式检查（抽帧、联系表、测量），不要把静帧当成看过成片。
+                所有模式都主动审片。用 evidence extract 或 sheet 取证并实际查看，按观察 review_sample；自检未过先修。深度协作或指定先看时展示实片并 approve_sample。极短全长初版 shortDraft 通过后可能直接登记为全片。未连续观看或未试听要说明；先尝试其他验证工具，抽帧不等于观看，测量不等于听感。对照分镜给出判断和改法。反馈含糊先澄清，保护保留项，修改另存。全片独立取证、review_full，再 verify_delivery；核对 technical、current、content，区分文件可用、专业判断和用户满意。用 traceId 收尾 finish_run，按需 export_run 脱敏记录，导出不等于外发。
 
-                局部任务（改字幕、修一段声音、查一个片段、审一支已有视频、判断能不能发）按该任务本身的范围做，不必重走整片流程。
+                已有项目按影响更新文档，独立局部编辑精简记录；纯转码、压缩、提取、分析或审片无需三份文档。只要思路或试验就停在请求范围内。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -139,8 +139,8 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
-          - id: tool-office
-            name: '@deepseek-ai/dsh-tool-office'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-plugin-manager
@@ -150,7 +150,7 @@
             name: '@deepseek-ai/dsh-plugin-market/tools'
             disabled: true
           - id: controlled-video
-            name: 'dsh-plugin-control-your-video'
+            name: 'dsh-plugin-control-your-video/tools'
     - id: preset-control-your-video-research
       name: '@deepseek-ai/dsh-agent-preset'
       config:

@@ -46,10 +46,11 @@ export function discoverMediaModels(providers = []) {
 
 const consumedApprovals = new WeakSet();
 
+// Legacy, direct adapter compatibility only. CYV uses the persistent project ledger.
 export async function executeOneMediaRequest({ providers, request, approved, signal }) {
   if (!approved || consumedApprovals.has(approved) || approved.operationId !== request.operationId || approved.model !== request.model
     || approved.provider !== request.provider || approved.costLimit !== request.costLimit
-    || approved.currency !== request.currency) {
+    || approved.currency !== request.currency || approved.prompt !== request.prompt || approved.purpose !== request.purpose) {
     throw new Error('This model selection and spending limit need separate explicit approval.');
   }
   const provider = providers.find(candidate => candidate.id === request.provider);
@@ -58,11 +59,16 @@ export async function executeOneMediaRequest({ providers, request, approved, sig
     throw new Error('Provide a nonnegative spending cap in the smallest currency unit.');
   }
   consumedApprovals.add(approved);
-  const estimate = await provider.estimate(request, { signal });
+  const snapshot = Object.freeze({ ...request });
+  signal?.throwIfAborted();
+  let estimate;
+  try { estimate = await provider.estimate(snapshot, { signal }); }
+  catch { signal?.throwIfAborted(); throw new Error('Media estimate failed; generation was not started.'); }
   if (!Number.isSafeInteger(estimate) || estimate < 0 || estimate > approved.costLimit) {
     throw new Error('The media request is over budget or its cost cannot be verified.');
   }
   signal?.throwIfAborted();
   // One approved dispatch. Continuation, batch calls and retries need a separate design decision.
-  return provider.generate(request, { signal, maxCost: approved.costLimit });
+  try { return await provider.generate(snapshot, { signal, maxCost: estimate }); }
+  catch { throw Object.assign(new Error('Unknown media outcome; reconciliation required.'), { code: 'E_RECONCILE' }); }
 }

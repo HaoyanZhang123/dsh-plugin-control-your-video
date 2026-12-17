@@ -19,8 +19,11 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createWorkflow, askOnce, digestText, existingProjectFile, withProjectLock } from './tools/workflow.js';
-import { discoverLocalCapabilities, discoverMediaModels, executeOneMediaRequest } from './tools/capabilities.js';
-import { approveMediaGrant, approveMediaFromReceipt, generateFromMediaGrant } from './tools/media-grants.js';
+import { discoverLocalCapabilities, discoverMediaModels } from './tools/capabilities.js';
+import { approveMediaGrant, checkPlanMedia, stagePlanMedia, generateFromMediaGrant } from './tools/media-grants.js';
+import { startTrace, finishTrace, exportTrace, observe, getTraceMode } from './tools/trace.js';
+import { loadDocuments } from './tools/documents.js';
+import { installModeUI } from './tools/mode-ui.js';
 
 const executeFile = promisify(execFile);
 
@@ -36,7 +39,7 @@ const STATUSES = ['current', 'superseded', 'all'];
 const FLAGS = {
   extract: ['dir', 'source', 'revision', 'shot', 't', 'purpose', 'question', 'crop', 'force'],
   sheet: ['dir', 'source', 'revision', 'shot', 't', 'purpose', 'question', 'span', 'count', 'cols', 'force'],
-  measure: ['dir', 'source', 'revision', 'shot', 'kind', 't', 'purpose'],
+  measure: ['dir', 'source', 'revision', 'shot', 'kind', 't', 'purpose','from','to'],
   recall: ['dir', 'shot', 'revision', 'purpose', 'status', 'from', 'to', 'id'],
   gc: ['dir', 'yes'],
   'plan-check': ['dir'],
@@ -109,6 +112,7 @@ const PARAMETERS = {
       description: '抽帧、测量时长/黑帧/响度、查本项目证据或检查当前计划。',
     },
     project: { type: 'string', description: '相对于当前工作区的已存在作品目录。' },
+    traceId: { type: 'string' },
     source: {
       type: 'string',
       description: 'extract 与 measure 必填：被取证的成片或素材路径。',
@@ -175,7 +179,8 @@ const DESCRIPTION =
 const TEXT = { type: 'string' };
 const TEXT_LIST = { type: 'array', items: TEXT };
 const ACTIONS = [
-  'create', 'open', 'import_assets', 'status', 'creative', 'save_plan', 'read_plan',
+  'start_run', 'resume_run', 'finish_run', 'stop_recording', 'export_run', 'set_mode', 'hold_sample', 'save_documents', 'review_sample', 'review_full', 'verify_delivery',
+  'create', 'open', 'import_assets', 'status', 'creative', 'read_plan',
   'check_plan', 'approve_plan', 'render_sample', 'approve_sample', 'render_full',
   'revise_full', 'local_capabilities', 'media_models', 'subtitle_edit', 'save_experience',
   'read_reference', 'read_experience', 'list_assets', 'generate_one_asset',
@@ -188,6 +193,13 @@ const WORKFLOW_PARAMETERS = {
   required: ['action'],
   properties: {
     action: { type: 'string', enum: ACTIONS },
+    mode: { type: 'string', enum: ['auto','smart','deep'] },
+    recording:{type:'string',enum:['normal','research'],description:'普通模式默认；研究记录须用户单独确认。'},
+    baseDigest:{...TEXT,description:'改稿时提供 read_plan 读取的原三文档摘要，防止覆盖手改。'},
+    brief: TEXT, plan: TEXT, storyboard: TEXT, shortDraft: { type: 'boolean' },
+    evidenceIds: TEXT_LIST, findings: TEXT, passed: { type: 'boolean' },
+    traceId: { ...TEXT, description: 'start_run 返回的整次运行标识，非 prepare_run 返回的阶段 runId。' },
+    taskId: TEXT, inputRevision: { type: 'integer', minimum: 1 }, configId: TEXT,
     project: { ...TEXT, description: '当前工作区下的作品目录。项目动作必填。' },
     sources: { ...TEXT_LIST, description: '仅填当前用户提供或明确授权的现有本地素材路径。' },
     direction: { ...TEXT, description: 'creative 待用户确认的创意方向和关键保留项。' },
@@ -209,7 +221,8 @@ const WORKFLOW_PARAMETERS = {
     stage: { type: 'string', enum: ['sample', 'full', 'revision'], description: 'prepare_run 的制作阶段。' },
     runId: { ...TEXT, description: 'register_artifact 使用先前 prepare_run 返回的 ID。' },
     sampleShots: { type: 'array', items: { type: 'integer' }, description: '最能验证方案关键效果的镜头 ID。' },
-    sampleMaxSeconds: { type: 'number', description: '可选的小样时长上限。包含所有镜头时必填，须短于所选镜头总时长。' },
+    sampleMaxSeconds: { type: 'number', description: '普通小样全选时须截短。shortDraft 全长初版不得截短。' },
+    sampleStart:{type:'number',minimum:0,description:'在所选镜头拼接时间线上从哪秒开始，配合 sampleMaxSeconds 验证风险片段。'},
     media: {
       type: 'array',
       maxItems: 8,
@@ -245,7 +258,7 @@ const WORKFLOW_PARAMETERS = {
     costLimit: { type: 'integer', description: 'approve_media 指累计预算。独立单次请求指该次上限。金额用最小货币单位。' },
     purpose: { ...TEXT, description: 'approve_media 的项目用途与获准文本范围；授权后调用传同一用途。' },
     grantId: { ...TEXT, description: '用项目内已批准的模型与费用额度时，传 approve_media 返回的 ID。' },
-    operationId: { ...TEXT, description: '使用 grantId 时必填。每个素材请求一个稳定 ID；查询或恢复用原 ID。' },
+    operationId: { ...TEXT, description: '使用 grantId 时必填。单次省略按同型号、币种、文本复用；查询或恢复用原 ID。' },
     counter: { ...TEXT, description: '该经验的适用边界或反例。' },
   },
 };
@@ -320,26 +333,6 @@ async function editLocalSubtitle(project, args, execution, requestApproval, prod
     outputPath: `output/subtitle-${randomUUID()}.mp4`, signal: execution.signal });
 }
 
-async function generateOneAsset(project, args, execution, requestApproval, providers) {
-  const selected = discoverMediaModels(providers).find(model => model.provider === args.provider && model.model === args.model);
-  if (!selected) throw new Error('No matching media model is configured.');
-  if (!args.text?.trim() || args.text.length > 10000) throw new Error('Supply a standalone media request.');
-  if (!/^[A-Z]{3}$/.test(args.currency) || !Number.isSafeInteger(args.costLimit) || args.costLimit < 0) {
-    throw new Error('Set a currency and one-request spending cap.');
-  }
-  const request = { operationId: randomUUID(), provider: selected.provider, model: selected.model,
-    currency: args.currency, costLimit: args.costLimit, prompt: args.text };
-  const modelReceipt = await askOnce(requestApproval, execution, '这项独立素材任务是否采用该模型？ / Use this model for the standalone asset?',
-    `${request.provider} / ${request.model}\n${request.prompt}\n\n提示词将发送到所选服务。The prompt will be sent to this service.`);
-  if (!modelReceipt) return { approved: false };
-  const costReceipt = await askOnce(requestApproval, execution, '是否授权这一次外部调用的费用？ / Approve the cost of this single dispatch?',
-    `${request.provider} / ${request.model}\n${request.costLimit} ${request.currency} 的最小货币单位 / minor units`);
-  if (!costReceipt) return { approved: false };
-  const result = await executeOneMediaRequest({ providers, request, approved: { ...request }, signal: execution.signal });
-  const path = await saveGeneratedAsset(project, result, request.operationId, execution.signal);
-  return { path, provider: request.provider, model: request.model };
-}
-
 async function saveGeneratedAsset(project, result, operationId, signal) {
   signal?.throwIfAborted();
   const types = { 'image/png': '.png', 'image/jpeg': '.jpg', 'audio/wav': '.wav', 'video/mp4': '.mp4' };
@@ -407,16 +400,13 @@ export async function apply(ctx) {
     },
     render: production.renderProduction,
     registerExternal: production.registerExternalArtifact,
+    preflightPlanMedia({ media }) {
+      checkPlanMedia(media, ctx.get('controlYourVideoMediaProviders') ?? []);
+    },
     async mintPlanMedia({ project: target, receipt, media, planDigest, execution: runContext }) {
       const providers = ctx.get('controlYourVideoMediaProviders') ?? [];
       const { store: mediaStore } = await mediaStoreFor(target);
-      const grants = [];
-      for (const declaration of media) {
-        grants.push(await approveMediaFromReceipt({
-          project: target, declaration, execution: runContext, providers, store: mediaStore, receipt, planDigest,
-        }));
-      }
-      return grants;
+      return stagePlanMedia({ project: target, media, execution: runContext, providers, store: mediaStore, receipt, planDigest });
     },
     locks: store.locks,
   });
@@ -443,12 +433,73 @@ export async function apply(ctx) {
     };
   };
 
-  ctx.tools.register({
+  const modes=installModeUI(ctx,{open,workflow});
+  const active = new WeakMap();
+  const observedTools=new Set(['skill','pwsh','bash','web_search','web_fetch','read','write','edit','apply_patch','subagent','workflow','ask_user_question']);
+  ctx.on?.('tools/result',(exec,result)=>{
+    const session=active.get(exec.agent);
+    if(session?.recording!=='research'||!observedTools.has(exec.name)) return;
+    const meta={recording:'research',callId:exec.callId,args:{hostTool:exec.name}};
+    if(exec.name==='skill') meta.args.skill=exec.arguments?.name;
+    const failed=!!result.isError;
+    session.pending=session.pending.then(async()=>{
+      if(await mediaProjectIdentity(session.root)!==session.identity) return;
+      await observe(session.root,session.id,'host_tool',async()=>({failed}),meta);
+    }).catch(()=>{});
+  });
+  function register(tool) {
+    ctx.tools.register({ ...tool, async execute(args, execution) {
+      if (['read_reference','read_experience','local_capabilities','media_models'].includes(args.action)) {
+        const run=active.get(execution.agent);
+        const invoke=()=>tool.execute(args,execution);
+        if(run?.recording!=='research' || await mediaProjectIdentity(run.root).catch(()=>null)!==run.identity) return invoke();
+        return observe(run.root,run.id,args.action,invoke,{callId:execution.callId,args,recording:'research'});
+      }
+      if (!args.project || ['create','open'].includes(args.action)) return tool.execute(args, execution);
+      const project = await open(hostProjectScope(ctx,execution),args.project);
+      const key=execution.agent;
+      const session=active.get(key);
+      const identity=await mediaProjectIdentity(project.root);
+      const current=session?.root===project.root && session.identity===identity ? session : null;
+      const id = args.traceId ?? current?.id;
+      if (tool.name==='cyv' && ['start_run','resume_run','stop_recording','finish_run','export_run'].includes(args.action)) {
+        if(args.action==='stop_recording') {
+          if(!session || session.root!==project.root) return JSON.stringify({stopped:false});
+          active.delete(key);
+          await session.pending;
+          return JSON.stringify({stopped:true,traceId:session.id});
+        }
+        if(['start_run','resume_run'].includes(args.action)&&session) throw new Error('已有运行记录，请先 finish_run 或 stop_recording。');
+        try {
+          if (args.action==='start_run'||args.action==='resume_run') {
+            const recording=args.action==='resume_run'?await getTraceMode(project.root,id):args.recording??'normal';
+            if(recording==='research') {
+              const consent=await askOnce(requestApproval,execution,'本次运行开启本地研究记录？',`${project.root}\n记录本会话工具类别、视频技能名、动作结果与匿名版本关联，直到 finish_run 或 stop_recording。不保存命令、对话、私有推理或素材，不授权上传。`);
+              if(!consent) return JSON.stringify({approved:false});
+            }
+            if(await mediaProjectIdentity(project.root)!==identity || active.has(key)) throw new Error();
+            const trace=args.action==='resume_run'?{traceId:id}:await startTrace(project.root,args);
+            active.set(key,{root:project.root,identity,id:trace.traceId,recording,pending:Promise.resolve()});
+            return JSON.stringify({...trace,recording});
+          }
+          if(current?.id===id) await current?.pending;
+          const verification=await workflow(project,{action:'verify_delivery'},execution);
+          const result=await (args.action==='finish_run'?finishTrace:exportTrace)(project.root,id,verification);
+          if(args.action==='finish_run' && current?.id===id) active.delete(key);
+          return JSON.stringify(result);
+        } catch { throw new Error('运行档案不可用或不完整，请检查 traceId、文件和运行状态。'); }
+      }
+      if(args.traceId && current?.id!==id) throw new Error('请先用 resume_run 恢复目标档案。');
+      if(current) await current.pending;
+      return observe(project.root,id,args.action,()=>tool.execute(args,execution,project),{callId:execution.callId,args,recording:current?.recording});
+    }});
+  }
+  register({
     name: 'cyv',
     description: '受控视频创作。状态、项目和素材、创意/完整方案/小样确认、真实制作与局部字幕。按用户选择的阶段执行。',
     parameters: WORKFLOW_PARAMETERS,
     output,
-    async execute(args, execution) {
+    async execute(args, execution, opened) {
       const workspace = hostProjectScope(ctx, execution);
       if (args.action === 'local_capabilities') {
         const capabilities = await discoverLocalCapabilities(execution.signal);
@@ -482,23 +533,37 @@ export async function apply(ctx) {
         if (!receipt) return JSON.stringify({ approved: false });
         return JSON.stringify(await searchLibrary(workspace, args.query, { scene: args.scene }));
       }
-      const project = await open(workspace, args.project, args.action === 'create');
-      if (args.action === 'create' || args.action === 'open') return JSON.stringify({ root: project.root });
+      const project = opened ?? await open(workspace, args.project, args.action === 'create');
+      if (args.action === 'create' || args.action === 'open') {
+        await modes.bind(execution,project);
+        return JSON.stringify({ root: project.root });
+      }
       if (args.action === 'list_assets') return JSON.stringify(await listAssets(project));
       if (args.action === 'approve_media' || args.action === 'generate_one_asset') {
         const providers = ctx.get('controlYourVideoMediaProviders') ?? [];
         return exclusive(project, async () => {
-          if (args.action === 'generate_one_asset' && args.grantId === undefined && args.operationId === undefined) {
-            return JSON.stringify(await generateOneAsset(project, args, execution, requestApproval, providers));
-          }
           // A different project created later at the same path must get new approvals.
           const { identity, store: mediaStore } = await mediaStoreFor(project);
           if (args.action === 'approve_media') {
             return JSON.stringify(await approveMediaGrant({ project, args, execution, requestApproval, providers, store: mediaStore }));
           }
-          return JSON.stringify(await generateFromMediaGrant({ project, args, execution, providers, store: mediaStore,
+          return JSON.stringify(await generateFromMediaGrant({ project, args, execution, providers, store: mediaStore, requestApproval,
+            async checkProject() {
+              if (await mediaProjectIdentity(project.root) !== identity) throw new Error('The project directory was replaced.');
+            },
             readArtifactDigest: path => sha256File(existingProjectFile(project.root, path)),
-            resolvePlanDigest: () => sha256File(join(project.root, 'plan.md')).catch(() => null),
+            resolvePlanDigest: async grant => {
+              const digest = (await loadDocuments(project.root))?.digest;
+              const state = store.get(digestText(process.platform==='win32'?project.root.toLowerCase():project.root));
+              const current = state?.plan;
+              if (!digest || state?.projectIdentity !== identity || state.planHold || current?.contract !== 3 ||
+                  current.decision !== 'user' || current.creativeDigest !== state.creative?.digest || current.digest !== digest ||
+                  !grant.receipts.every(r => r.questionId === current.receipt?.questionId)) return null;
+              for (const file of [...(current.assets ?? []), ...(current.external?.inputs ?? [])]) {
+                if (await sha256File(existingProjectFile(project.root, file.path)) !== file.digest) return null;
+              }
+              return current.media?.some(item => item.grantId === grant.id && item.costLimit === grant.costLimit) ? digest : null;
+            },
             async saveArtifact(artifact, id) {
               if (await mediaProjectIdentity(project.root) !== identity) throw new Error('The project directory was replaced.');
               return saveGeneratedAsset(project, artifact, id, execution.signal);
@@ -531,18 +596,20 @@ export async function apply(ctx) {
           throw new Error('The local FFmpeg/FFprobe encoders required by this plan are unavailable.');
         }
       }
-      return JSON.stringify(await workflow(project, args, execution));
+      const result=await workflow(project, args, execution);
+      if (args.action==='status'||args.action==='set_mode') await modes.bind(execution,project);
+      return JSON.stringify(result);
     },
   });
 
-  ctx.tools.register({
+  register({
     name: 'evidence',
     description: DESCRIPTION,
     parameters: PARAMETERS,
     output,
     timeoutMs: TIMEOUT_MS,
-    async execute(args, execution) {
-      const project = await open(hostProjectScope(ctx, execution), args.project);
+    async execute(args, execution, opened) {
+      const project = opened ?? await open(hostProjectScope(ctx, execution), args.project);
       if (args.action === 'plan-check') return JSON.stringify(await workflow(project, { action: 'check_plan' }, execution));
       if (args.action === 'gc') throw new Error('Evidence cleanup is available in the standalone tool.');
       if (args.revision && !/^[A-Za-z0-9_-]{1,60}$/.test(args.revision)) throw new Error('Invalid revision ID.');

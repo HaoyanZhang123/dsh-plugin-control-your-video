@@ -7,7 +7,7 @@
  *
  * 设计约束（都来自规范，不是可选项）：
  *   - 索引是一个 JSON 数组，字段名固定，不改名。
- *   - 去重键 (revision, shot, t, purpose)：同键只存一份。
+ *   - 按源摘要、修订、镜号、时间、用途、动作与参数去重。
  *   - 重渲不覆盖旧证据：新修订另起条目，旧条目标 superseded，旧文件不删。
  *   - 默认只返回 current。
  *   - gc 只清 superseded，且必须显式确认。
@@ -26,6 +26,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { checkPlan } from './plan-check.js';
+import { verifyFile } from './verification.js';
 
 /** plan-check 的严重度标签，与 tools/plan-check.js 里的一致。 */
 const SEVERITY_RED = 'red';
@@ -130,7 +131,7 @@ async function readIndex(dir) {
     throw error;
   });
   if (!info) return [];
-  if (!info.isFile() || info.isSymbolicLink()) die('证据索引必须是普通文件。');
+  if (!info.isFile() || info.nlink !== 1) die('证据索引必须是普通文件。');
   let raw;
   try {
     raw = await fsp.readFile(file, 'utf8');
@@ -146,6 +147,7 @@ async function readIndex(dir) {
   }
   if (!Array.isArray(parsed)) die(`${file} 顶层必须是数组（规范 §1.5）。`);
   for (const [i, entry] of parsed.entries()) {
+    if (typeof entry?.file !== 'string' || !/^[a-z0-9_.-]+\.(png|json)$/i.test(entry.file) || /^index\.json$/i.test(entry.file)) die('证据文件名无效。');
     for (const key of ['id', 'file', 'revision', 'shot', 't', 'purpose', 'status']) {
       if (!(key in entry)) die(`${file} 第 ${i + 1} 条缺字段 ${key}，索引已走形。`);
     }
@@ -161,41 +163,41 @@ async function writeIndex(dir, entries) {
 async function ensureDir(dir) {
   if (!dir) die('缺少 --dir（作品文件夹下的 work/evidence）。');
   await fsp.mkdir(dir, { recursive: true });
+  if (!(await fsp.lstat(dir)).isDirectory()) die('证据目录必须是普通目录。');
 }
 
-/**
- * 去重键：同一 (revision, shot, t, purpose) 只存一份。
- * 返回命中的 current 条目或 undefined。
- */
-function findDuplicate(entries, revision, shot, t, purpose, sheet = false) {
-  return entries.find(
-    (e) =>
-      isSheet(e) === sheet &&
-      e.revision === revision &&
-      Number(e.shot) === Number(shot) &&
-      Math.abs(Number(e.t) - Number(t)) < 0.05 &&
-      e.purpose === purpose &&
-      e.status === 'current',
-  );
-}
-
-/** 新修订到手后，把同 (shot, t, purpose) 的旧修订标 superseded（旧文件不删）。 */
-function supersedeOlder(entries, revision, shot, t, purpose, sheet = false) {
-  let changed = 0;
-  for (const e of entries) {
-    if (
-      isSheet(e) === sheet &&
-      e.revision !== revision &&
-      Number(e.shot) === Number(shot) &&
-      Math.abs(Number(e.t) - Number(t)) < 0.05 &&
-      e.purpose === purpose &&
-      e.status === 'current'
-    ) {
-      e.status = 'superseded';
-      changed += 1;
-    }
+// 旧条目可回看，但其源、参数和文件完整性不能从旧 id 推断。
+async function prepareEvidence(opts, entries, shot, t, purpose, suffix, params) {
+  if (!/^[A-Za-z0-9_-]{1,60}$/.test(opts.revision) || !Number.isSafeInteger(Number(shot)) || Number(shot) < 0) die('修订或镜号无效。');
+  const source_sha256 = await sha256(opts.source);
+  const revision = String(opts.revision);
+  const match = e => e.status === 'current' && e.shot === Number(shot) && e.t === t && e.purpose === purpose &&
+    Object.entries(params).every(([key, value]) => e[key] === value);
+  const ext = params.action === 'measure' ? '.json' : '.png';
+  const base = makeId(revision, shot, t, purpose, suffix);
+  const existing = entries.find(e => match(e) && e.revision === revision && e.source_sha256 === source_sha256 &&
+    (e.id === base || (e.id.startsWith(`${base}-`) && /^[a-f0-9-]{36}$/.test(e.id.slice(base.length + 1)))) && e.file === e.id + ext);
+  let id = existing?.id ?? base;
+  if (!existing && (entries.some(e => e.id === id || e.file === id + ext) || fs.existsSync(path.join(opts.dir, id + ext)))) id += `-${randomUUID()}`;
+  const file = id + ext;
+  const filePath = path.join(opts.dir, file);
+  const reuse = existing && !opts.force && params.action !== 'measure' &&
+    (await verifyFile(path.resolve(opts.dir), { path: file, digest: existing.file_sha256 })).state === 'valid';
+  async function save(extra = {}) {
+    if (await sha256(opts.source) !== source_sha256) throw new Error('取证期间源文件已改变，请重新取证。');
+    const entry = { id, file, revision, shot: Number(shot), t, purpose, ...params, ...extra, source_sha256,
+      file_sha256: await sha256(filePath), derived_from: opts.derivedFrom ?? null, created: nowIso(),
+      question: opts.question || existing?.question || '', finding: '', status: 'current' };
+    // A sample, a full cut and a revision can share the same shot/time. Never
+    // invalidate a review by observing a different source or revision.
+    const older = entries.filter(e => match(e) && e.revision === revision && e.source_sha256===source_sha256 && e.id!==id);
+    for (const old of older) old.status = 'superseded';
+    if (existing) Object.assign(existing, entry);
+    else entries.push(entry);
+    await writeIndex(opts.dir, entries);
+    return older.length;
   }
-  return changed;
+  return { id, fileName: file, filePath, reuse, save, existing };
 }
 
 /** 拼 id：r{修订}-s{镜号}-{t}s-{用途}[派生后缀]。 */
@@ -228,26 +230,20 @@ async function actionExtract(opts) {
   }
 
   const entries = await readIndex(dir);
-  const dup = findDuplicate(entries, opts.revision, opts.shot, t, opts.purpose);
-  if (dup && !opts.force) {
-    log(`已存在同键证据，复用不重抽：${dup.id}（要重抽加 --force）`);
-    return;
-  }
-
-  const cropSuffix = opts.crop ? '-crop' : '';
-  const id = makeId(opts.revision, opts.shot, t, opts.purpose, cropSuffix);
-  const fileName = `${id}.png`;
-  const filePath = path.join(dir, fileName);
-
   const args = ['-y', '-ss', String(t), ...LOCAL_INPUT, '-i', opts.source, '-frames:v', '1'];
+  let crop = null;
   if (opts.crop) {
     // x,y,w,h 物理像素
     const parts = String(opts.crop).split(',').map((v) => Number(v.trim()));
-    if (parts.length !== 4 || parts.some((v) => !Number.isFinite(v))) {
-      die('--crop 要写成 x,y,w,hh（四个整数）。');
+    if (parts.length !== 4 || parts.some((v, i) => !Number.isSafeInteger(v) || v < (i < 2 ? 0 : 1))) {
+      die('--crop 要写成 x,y,w,h（四个整数）。');
     }
+    crop = parts.join(',');
     args.push('-vf', `crop=${parts[2]}:${parts[3]}:${parts[0]}:${parts[1]}`);
   }
+  const { id, fileName, filePath, existing, reuse, save } = await prepareEvidence(opts, entries, opts.shot, t,
+    opts.purpose, crop ? '-crop' : '', { action: 'extract', crop });
+  if (reuse) return log(`已存在同键证据，复用不重抽：${id}（要重抽加 --force）`);
   const temporary = path.join(dir, `.frame-${randomUUID()}.png`);
   args.push('-q:v', '2', temporary);
   try {
@@ -258,54 +254,14 @@ async function actionExtract(opts) {
     await fsp.rm(temporary, { force: true });
   }
 
-  const sourceSha = await sha256(opts.source);
-
-  if (dup && opts.force) {
-    const i = entries.indexOf(dup);
-    entries[i] = {
-      ...dup,
-      file: fileName,
-      source_sha256: sourceSha,
-      created: nowIso(),
-      question: opts.question || dup.question,
-      finding: '',
-      status: 'current',
-    };
-    await writeIndex(dir, entries);
-    log(`重抽完成：${id}（finding 已清空，需要重新看一遍）`);
-    return;
-  }
-
-  const superseded = supersedeOlder(entries, opts.revision, opts.shot, t, opts.purpose);
-
-  entries.push({
-    id,
-    file: fileName,
-    revision: String(opts.revision),
-    shot: Number(opts.shot),
-    t,
-    purpose: opts.purpose,
-    source_sha256: sourceSha,
-    derived_from: opts.derivedFrom || (opts.crop ? null : null),
-    created: nowIso(),
-    // 问题必须现在写。写不出问题的取证，本来就不该发生。
-    question: opts.question || '',
-    finding: '',
-    status: 'current',
-  });
-
-  await writeIndex(dir, entries);
+  const superseded = await save();
+  if (existing) return log(`重抽完成：${id}（finding 已清空，需要重新看一遍）`);
   log(`已抽取：${fileName}`);
   if (!opts.question) log('注意：没写 --question。这条证据暂时回答不了任何问题，看之前先补上。');
   if (superseded) log(`已把 ${superseded} 条同键的旧修订标为 superseded（旧文件保留）。`);
 }
 
 // ── 动作：sheet（联系表） ────────────────────────────────────────────────────
-
-/** 带 span 的是联系表；它和同键的单帧证据互不替代。 */
-function isSheet(entry) {
-  return typeof entry.span === 'number';
-}
 
 /**
  * 把一段时间里的若干帧拼成一张联系表。
@@ -342,13 +298,10 @@ async function actionSheet(opts) {
   }
 
   const rows = Math.ceil(count / cols);
-  const id = makeId(opts.revision, opts.shot, t, purpose, `-sheet${count}x${cols}`);
-  const fileName = `${id}.png`;
-  const filePath = path.join(dir, fileName);
-
   const entries = await readIndex(dir);
-  const existing = entries.find((e) => e.id === id && e.status === 'current');
-  if (existing && !opts.force) {
+  const { id, fileName, filePath, reuse, save } = await prepareEvidence(opts, entries, opts.shot, t,
+    purpose, `-sheet${count}x${cols}`, { action: 'sheet', span, count, cols });
+  if (reuse) {
     log(`已存在这张联系表，复用不重抽：${id}（要重抽加 --force）`);
     return;
   }
@@ -377,33 +330,7 @@ async function actionSheet(opts) {
     .filter((v) => Number.isFinite(v))
     .slice(0, count);
 
-  const sourceSha = await sha256(opts.source);
-  const entry = {
-    id,
-    file: fileName,
-    revision: String(opts.revision),
-    shot: Number(opts.shot),
-    t,
-    purpose,
-    span,
-    count,
-    cols,
-    times,
-    source_sha256: sourceSha,
-    derived_from: null,
-    created: nowIso(),
-    question: opts.question || '',
-    finding: '',
-    status: 'current',
-  };
-
-  const superseded = supersedeOlder(entries, opts.revision, opts.shot, t, purpose, true);
-  if (existing) {
-    entries[entries.indexOf(existing)] = { ...entry, question: opts.question || existing.question };
-  } else {
-    entries.push(entry);
-  }
-  await writeIndex(dir, entries);
+  const superseded = await save({ times });
 
   log(`已生成联系表：${fileName}`);
   log(`  覆盖 ${t}—${(t + span).toFixed(1)} 秒，${count} 帧，格 ${cols}×${rows}`
@@ -460,9 +387,15 @@ async function actionMeasure(opts) {
   }
 
   const entries = await readIndex(dir);
-  const id = makeId(opts.revision, shot, t, purpose, `-${kind}`);
-  const fileName = `${id}.json`;
-  const filePath = path.join(dir, fileName);
+  if (!['duration', 'black', 'loudness', 'silence'].includes(kind)) die('--kind 无效。');
+  const params = { action: 'measure', kind };
+  if (kind === 'loudness') {
+    params.from = Number(opts.from ?? 0);
+    params.to = opts.to === undefined ? null : Number(opts.to);
+    if (!Number.isFinite(params.from) || params.from < 0 ||
+        (params.to !== null && (!Number.isFinite(params.to) || params.to <= params.from))) die('响度测量范围无效。');
+  }
+  const { id, fileName, filePath, existing, save } = await prepareEvidence(opts, entries, shot, t, purpose, `-${kind}`, params);
 
   let result;
 
@@ -508,9 +441,10 @@ async function actionMeasure(opts) {
     };
   } else if (kind === 'loudness') {
     requireTool('ffmpeg');
-    const args = [...LOCAL_INPUT, '-i', opts.source];
-    if (opts.from !== undefined) args.push('-ss', String(Number(opts.from)));
-    if (opts.to !== undefined) args.push('-to', String(Number(opts.to)));
+    const args = [...LOCAL_INPUT];
+    if (params.from) args.push('-ss', String(params.from));
+    if (params.to !== null) args.push('-to', String(params.to));
+    args.push('-i', opts.source);
     args.push('-af', 'ebur128=peak=true', '-f', 'null', '-');
     const r = spawnSync('ffmpeg', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
     if (r.error || r.status !== 0) die('音频测量失败：' + (r.error?.message ?? r.stderr?.trim()));
@@ -525,7 +459,7 @@ async function actionMeasure(opts) {
       integrated_lufs: Number(I[1]),
       true_peak_dbfs: TP ? Number(TP[1]) : null,
       lra_lu: LRA ? Number(LRA[1]) : null,
-      range: { from_s: opts.from ?? 0, to_s: opts.to ?? null },
+      range: { from_s: params.from, to_s: params.to },
       // 响度达标不等于听感对，这条必须在结果里一起给出去。
       note: '响度是交付门槛，不是好听程度。达标不等于混音对，也不能代替真听一遍。',
       measured_at: nowIso(),
@@ -555,40 +489,9 @@ async function actionMeasure(opts) {
     die(`--kind 只能是 duration / black / loudness / silence，收到 ${kind}。`);
   }
 
-  await fsp.writeFile(filePath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
-
-  const sourceSha = await sha256(opts.source);
-  const dup = findDuplicate(entries, opts.revision, shot, t, purpose);
-  const superseded = supersedeOlder(entries, opts.revision, shot, t, purpose);
-
-  if (dup) {
-    // 同一键已有条目：只更新文件与哈希，finding 清空——旧结论对应的是旧读数。
-    Object.assign(dup, {
-      file: fileName,
-      source_sha256: sourceSha,
-      created: nowIso(),
-      finding: '',
-    });
-    await writeIndex(dir, entries);
-    log(`重测完成：${dup.id}（finding 已清空）`);
-  } else {
-    entries.push({
-      id,
-      file: fileName,
-      revision: String(opts.revision),
-      shot,
-      t,
-      purpose,
-      source_sha256: sourceSha,
-      derived_from: null,
-      created: nowIso(),
-      question: opts.question || '',
-      finding: '',
-      status: 'current',
-    });
-    await writeIndex(dir, entries);
-    log(`已测量：${fileName}`);
-  }
+  await writeJsonAtomic(filePath, result);
+  const superseded = await save();
+  log(existing ? `重测完成：${id}（finding 已清空）` : `已测量：${fileName}`);
   if (superseded) log(`已把 ${superseded} 条同键的旧修订标为 superseded。`);
 
   // 把读数直接打出来，方便当场写 finding。
